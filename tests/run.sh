@@ -104,12 +104,26 @@ EOF
 exit 0
 EOF
   chmod +x "$FAKE_BIN/omarchy-restart-waybar" || fail "could not create fake Waybar restart helper"
+  make_fake_gsr_cli
   make_fake_pactl
+  make_fake_systemd_inhibit
   export HOME XDG_CONFIG_HOME PATH
   unset FAKE_GSR_LOG FAKE_GSR_VENDOR FAKE_GSR_CODECS FAKE_GSR_INFO_STATUS
+  unset FAKE_GSR_CLI_LOG FAKE_GSR_CLI_FAIL
+  unset FAKE_NVENC_API_ERROR FAKE_CANCEL_HANG
+  unset FAKE_MAINPID_CHANGE
   unset FAKE_ENCODER_LOG FAKE_FFMPEG_NVENC_STATUS FAKE_FFMPEG_VULKAN_STATUS
   unset FAKE_NOTIFY_LOG FAKE_SYSTEMCTL_LOG FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_FRAGMENT FAKE_SYSTEMCTL_DROPINS FAKE_SYSTEMCTL_KILL_FAIL
   unset FAKE_AUDIO_MONITOR_FRAGMENT FAKE_AUDIO_MONITOR_DROPINS FAKE_ARCHIVE_SERVICE_FRAGMENT FAKE_ARCHIVE_SERVICE_DROPINS
+  unset FAKE_RESUME_MONITOR_FRAGMENT FAKE_RESUME_MONITOR_DROPINS FAKE_BUSCTL_EVENTS FAKE_BUSCTL_LOG
+  unset FAKE_BUSCTL_WAIT_SUPPORTED FAKE_SYSTEMCTL_RESET_FAIL FAKE_RESUME_MONITOR_STATE
+  unset FAKE_SYSTEMCTL_STOP_FAIL FAKE_SYSTEMCTL_ACTION_FAIL
+  unset FAKE_SYSTEMCTL_STATE_FILE FAKE_SYSTEMCTL_SLEEP_KILL_FAIL FAKE_INHIBIT_LOG FAKE_INHIBIT_FAIL
+  unset FAKE_BUSCTL_SLEEP_STATE FAKE_BUSCTL_SLEEP_STATE_FILE FAKE_BUSCTL_PROPERTY_FAIL
+  unset FAKE_CAPTURE_INFO_FILE FAKE_CAPTURE_SLEEP_LOG FAKE_CAPTURE_READY_AFTER FAKE_CAPTURE_READY_INFO
+  unset FAKE_CAPTURE_PROBE_LOG
+  unset FAKE_NVIDIA_RESUME_STATE_FILE
+  unset FAKE_SYSTEMCTL_MAIN_PID FAKE_SYSTEMCTL_RESTART_FAIL
   unset FAKE_ARCHIVE_TIMER_FRAGMENT FAKE_ARCHIVE_TIMER_DROPINS
   unset FAKE_PACTL_DEFAULT_SINK FAKE_PACTL_PORT FAKE_FFMPEG_LOG FAKE_FFMPEG_FAIL FAKE_FFPROBE_AUDIO_STREAMS
   unset FAKE_FFPROBE_VIDEO_STREAMS FAKE_FFPROBE_NO_VIDEO_FILE
@@ -136,6 +150,65 @@ if [[ "$*" == "--user is-failed --quiet gsr-replay.service" ]]; then
   [[ "${FAKE_SYSTEMCTL_STATE:-inactive}" == "failed" ]]
   exit
 fi
+if [[ "$*" == "--user show gsr-replay.service --property=MainPID --value" ]]; then
+  if [[ "${FAKE_MAINPID_CHANGE:-false}" == true && "$(<"${FAKE_SYSTEMCTL_STATE_FILE:?}")" == deactivating ]]; then
+    printf '456\n'
+    exit 0
+  fi
+  printf '%s\n' "${FAKE_SYSTEMCTL_MAIN_PID:-123}"
+  exit 0
+fi
+if [[ "$*" == "--user --no-block stop gsr-replay.service" ]]; then
+  [[ -z "${FAKE_SYSTEMCTL_ACTION_FAIL:-}" ]] || exit 1
+  if [[ "${FAKE_CANCEL_HANG:-false}" == true ]]; then
+    printf 'deactivating\n' >"${FAKE_SYSTEMCTL_STATE_FILE:?}"
+  else
+    printf 'inactive\n' >"${FAKE_SYSTEMCTL_STATE_FILE:?}"
+  fi
+  exit 0
+fi
+if [[ "$*" == "--user kill --kill-whom=all --signal=SIGKILL gsr-replay.service" ]]; then
+  printf 'inactive\n' >"${FAKE_SYSTEMCTL_STATE_FILE:?}"
+  exit 0
+fi
+if [[ "$*" == "--user --no-block --job-mode=fail try-restart gsr-replay.service" ]]; then
+  [[ "${FAKE_SYSTEMCTL_RESTART_FAIL:-false}" != true ]]
+  exit
+fi
+if [[ "$*" == "--system show nvidia-resume.service --property=ActiveState --value" ]]; then
+  if [[ -n "${FAKE_NVIDIA_RESUME_STATE_FILE:-}" ]]; then
+    cat "$FAKE_NVIDIA_RESUME_STATE_FILE"
+  else
+    printf 'inactive\n'
+  fi
+  exit 0
+fi
+if [[ "$*" == "--user show gsr-replay.service --property=ActiveState --value" ]]; then
+  if [[ -n "${FAKE_SYSTEMCTL_STATE_FILE:-}" ]]; then
+    cat "$FAKE_SYSTEMCTL_STATE_FILE"
+    exit 0
+  fi
+  [[ "${FAKE_SYSTEMCTL_STATE:-inactive}" != unavailable ]] || exit 1
+  printf '%s\n' "${FAKE_SYSTEMCTL_STATE:-inactive}"
+  exit 0
+fi
+if [[ "$*" == "--user kill --kill-whom=main --signal=SIGINT gsr-replay.service" ]]; then
+  [[ "${FAKE_SYSTEMCTL_SLEEP_KILL_FAIL:-false}" != true ]] || exit 1
+  [[ -z "${FAKE_SYSTEMCTL_STATE_FILE:-}" ]] || printf 'inactive\n' >"$FAKE_SYSTEMCTL_STATE_FILE"
+  [[ -z "${FAKE_INHIBIT_LOG:-}" ]] || printf 'recorder-stopped\n' >>"$FAKE_INHIBIT_LOG"
+  exit 0
+fi
+if [[ "$*" == "--user reset-failed gsr-replay.service" ]]; then
+  [[ "${FAKE_SYSTEMCTL_RESET_FAIL:-false}" != true ]]
+  exit
+fi
+if [[ "$*" == "--user stop gsr-replay-archive.service" && "${FAKE_SYSTEMCTL_STOP_FAIL:-false}" == true ]]; then
+  exit 1
+fi
+if [[ "$*" == "--user is-active --quiet gsr-replay-resume-monitor.service" ]]; then
+  [[ "${FAKE_RESUME_MONITOR_STATE:-active}" == active ]]
+  exit
+fi
 if [[ "$*" == "--user show gsr-replay.service --property=FragmentPath --value" ]]; then
   printf '%s\n' "${FAKE_SYSTEMCTL_FRAGMENT:-}"
   exit 0
@@ -150,6 +223,14 @@ if [[ "$*" == "--user show gsr-replay-audio-monitor.service --property=FragmentP
 fi
 if [[ "$*" == "--user show gsr-replay-audio-monitor.service --property=DropInPaths --value" ]]; then
   printf '%s\n' "${FAKE_AUDIO_MONITOR_DROPINS:-}"
+  exit 0
+fi
+if [[ "$*" == "--user show gsr-replay-resume-monitor.service --property=FragmentPath --value" ]]; then
+  printf '%s\n' "${FAKE_RESUME_MONITOR_FRAGMENT:-$XDG_CONFIG_HOME/systemd/user/gsr-replay-resume-monitor.service}"
+  exit 0
+fi
+if [[ "$*" == "--user show gsr-replay-resume-monitor.service --property=DropInPaths --value" ]]; then
+  printf '%s\n' "${FAKE_RESUME_MONITOR_DROPINS:-}"
   exit 0
 fi
 if [[ "$*" == "--user show gsr-replay-archive.service --property=FragmentPath --value" ]]; then
@@ -171,9 +252,37 @@ fi
 if [[ "$*" == "--user kill --kill-whom=main --signal=SIGUSR1 gsr-replay.service" && "${FAKE_SYSTEMCTL_KILL_FAIL:-false}" == "true" ]]; then
   exit 1
 fi
+if [[ -n "${FAKE_SYSTEMCTL_ACTION_FAIL:-}" && "$*" == "--user $FAKE_SYSTEMCTL_ACTION_FAIL gsr-replay.service" ]]; then
+  exit 1
+fi
 exit 0
 EOF
   chmod +x "$FAKE_BIN/systemctl" || fail "could not create fake systemctl"
+}
+
+make_fake_gsr_cli() {
+  cat >"$FAKE_BIN/gsr-cli" <<'EOF'
+#!/usr/bin/env bash
+set -u
+[[ -z "${FAKE_GSR_CLI_LOG:-}" ]] || printf '<%s>\n' "$@" >>"$FAKE_GSR_CLI_LOG"
+[[ "${FAKE_GSR_CLI_FAIL:-false}" != true ]]
+EOF
+  chmod +x "$FAKE_BIN/gsr-cli" || fail "could not create fake gsr-cli"
+}
+
+make_replay_socket() {
+  local socket="$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock" attempts=0
+  mkdir -m 700 "$(dirname -- "$socket")" || fail "could not create replay socket directory"
+  systemd-socket-activate --listen="$socket" /usr/bin/true >"$CASE_DIR/socket.log" 2>&1 &
+  SOCKET_PID=$!
+  trap 'kill "$SOCKET_PID" 2>/dev/null || true; wait "$SOCKET_PID" 2>/dev/null || true' EXIT
+  while [[ ! -S "$socket" && "$attempts" -lt 100 ]]; do
+    sleep 0.01
+    ((attempts += 1))
+  done
+  [[ -S "$socket" ]] || fail "test replay socket did not start: $(<"$CASE_DIR/socket.log")"
+  FAKE_SYSTEMCTL_MAIN_PID="$SOCKET_PID"
+  export FAKE_SYSTEMCTL_MAIN_PID
 }
 
 make_fake_notify_send() {
@@ -183,6 +292,42 @@ set -u
 printf '<%s>\n' "$@" >>"${FAKE_NOTIFY_LOG:?}"
 EOF
   chmod +x "$FAKE_BIN/notify-send" || fail "could not create fake notify-send"
+}
+
+make_fake_busctl() {
+  cat >"$FAKE_BIN/busctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == --help ]]; then
+  if [[ "${FAKE_BUSCTL_WAIT_SUPPORTED:-true}" == true ]]; then
+    printf '  wait [SERVICE] OBJECT INTERFACE SIGNAL\n'
+  fi
+elif [[ "$*" == *'get-property '* ]]; then
+  [[ "${FAKE_BUSCTL_PROPERTY_FAIL:-false}" != true ]] || exit 1
+  if [[ -n "${FAKE_BUSCTL_SLEEP_STATE_FILE:-}" ]]; then
+    cat "$FAKE_BUSCTL_SLEEP_STATE_FILE"
+  else
+    printf '%s\n' "${FAKE_BUSCTL_SLEEP_STATE:-b false}"
+  fi
+else
+  [[ -z "${FAKE_BUSCTL_LOG:-}" ]] || printf '%s\n' "$*" >>"$FAKE_BUSCTL_LOG"
+  printf '%s\n' "${FAKE_BUSCTL_EVENTS:-}"
+fi
+EOF
+  chmod +x "$FAKE_BIN/busctl" || fail "could not create fake busctl"
+}
+
+make_fake_systemd_inhibit() {
+  cat >"$FAKE_BIN/systemd-inhibit" <<'EOF'
+#!/usr/bin/env bash
+[[ "${FAKE_INHIBIT_FAIL:-false}" != true ]] || exit 1
+while [[ "${1:-}" == --* ]]; do shift; done
+[[ -z "${FAKE_INHIBIT_LOG:-}" ]] || printf 'acquired\n' >>"$FAKE_INHIBIT_LOG"
+"$@"
+result=$?
+[[ -z "${FAKE_INHIBIT_LOG:-}" ]] || printf 'released\n' >>"$FAKE_INHIBIT_LOG"
+exit "$result"
+EOF
+  chmod +x "$FAKE_BIN/systemd-inhibit" || fail "could not create fake inhibitor"
 }
 
 make_fake_findmnt() {
@@ -214,6 +359,11 @@ make_fake_recorder() {
 #!/usr/bin/env bash
 set -u
 if [[ "$*" == "--info" ]]; then
+  [[ -z "${FAKE_CAPTURE_PROBE_LOG:-}" ]] || printf 'probe\n' >>"$FAKE_CAPTURE_PROBE_LOG"
+  if [[ -n "${FAKE_CAPTURE_INFO_FILE:-}" ]]; then
+    cat "$FAKE_CAPTURE_INFO_FILE"
+    exit "${FAKE_GSR_INFO_STATUS:-0}"
+  fi
   printf '%s\n' 'section=gpu_info'
   printf 'vendor|%s\n' "${FAKE_GSR_VENDOR:-amd}"
   printf '%s\n' 'section=video_codecs'
@@ -231,7 +381,9 @@ make_fake_encoder_ffmpeg() {
 set -u
 printf '<%s>\n' "$@" >>"${FAKE_ENCODER_LOG:?}"
 case "$*" in
-  *h264_nvenc*) exit "${FAKE_FFMPEG_NVENC_STATUS:-0}" ;;
+  *h264_nvenc*)
+    [[ "${FAKE_NVENC_API_ERROR:-false}" != true ]] || printf 'Driver does not support the required nvenc API version. Required: 13.1 Found: 13.0\n' >&2
+    exit "${FAKE_FFMPEG_NVENC_STATUS:-0}" ;;
   *h264_vulkan*) exit "${FAKE_FFMPEG_VULKAN_STATUS:-0}" ;;
   *) exit 2 ;;
 esac
@@ -291,16 +443,21 @@ if [[ "${file##*/}" == "${FAKE_FFPROBE_FAIL_FILE:-__never__}" ]]; then
   exit 1
 fi
 case "$*" in
-  *stream=codec_type:format=duration*)
+  *stream=codec_type:stream_tags=handler_name:format=duration*)
     video_streams="${FAKE_FFPROBE_VIDEO_STREAMS:-1}"
     audio_streams="${FAKE_FFPROBE_AUDIO_STREAMS:-2}"
-    [[ "${file##*/}" == .gsr-replay-audio.*.mp4 ]] && audio_streams="${FAKE_FFPROBE_TEMP_AUDIO_STREAMS:-1}"
+    title="${FAKE_FFPROBE_FIRST_AUDIO_TITLE:-}"
+    if [[ "${file##*/}" == .gsr-replay-audio.*.mp4 ]]; then
+      audio_streams="${FAKE_FFPROBE_TEMP_AUDIO_STREAMS:-1}"
+      title="${FAKE_FFPROBE_TEMP_FIRST_AUDIO_TITLE:-}"
+    fi
     [[ "${file##*/}" == "${FAKE_FFPROBE_NO_VIDEO_FILE:-__never__}" ]] && video_streams=0
     for ((index = 0; index < video_streams; index += 1)); do
       printf 'codec_type=video\n'
     done
     for ((index = 0; index < audio_streams; index += 1)); do
       printf 'codec_type=audio\n'
+      ((index != 0)) || [[ -z "$title" ]] || printf 'TAG:handler_name=%s\n' "$title"
     done
     printf 'duration=%s\n' "${FAKE_FFPROBE_DURATION:-120.0}"
     ;;
@@ -317,6 +474,7 @@ install_expected_service() {
   mkdir -p "$(dirname -- "$service_path")"
   cp "$ROOT_DIR/systemd/gsr-replay.service" "$service_path"
   cp "$ROOT_DIR/systemd/gsr-replay-audio-monitor.service" "$(dirname -- "$service_path")/gsr-replay-audio-monitor.service"
+  cp "$ROOT_DIR/systemd/gsr-replay-resume-monitor.service" "$(dirname -- "$service_path")/gsr-replay-resume-monitor.service"
   cp "$ROOT_DIR/systemd/gsr-replay-archive.service" "$(dirname -- "$service_path")/gsr-replay-archive.service"
   cp "$ROOT_DIR/systemd/gsr-replay-archive.timer" "$(dirname -- "$service_path")/gsr-replay-archive.timer"
   FAKE_SYSTEMCTL_FRAGMENT="$service_path"
@@ -496,6 +654,8 @@ test_recorder_arguments() {
     -bm cbr \
     -q '12345' \
     -k h264 \
+    -ipc "$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock" \
+    -restart-replay-on-save no \
     -fm cfr \
     -fallback-cpu-encoding yes \
     -sc "$callback_path" \
@@ -518,6 +678,8 @@ test_recorder_arguments() {
     -bm cbr \
     -q '12345' \
     -k h264 \
+    -ipc "$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock" \
+    -restart-replay-on-save no \
     -fm cfr \
     -fallback-cpu-encoding yes \
     -sc "$callback_path" \
@@ -554,6 +716,16 @@ test_nvidia_encoder_fallbacks() {
   assert_contains "$actual" $'<-k>\n<auto>' "working NVENC changed the configured codec"
   assert_not_contains "$actual" '<-encoder>' "working NVENC unexpectedly selected CPU encoding"
   assert_not_contains "$CAPTURE_OUTPUT" 'Warning:' "working NVENC emitted a fallback warning"
+
+  FAKE_FFMPEG_NVENC_STATUS=1
+  FAKE_NVENC_API_ERROR=true
+  export FAKE_FFMPEG_NVENC_STATUS FAKE_NVENC_API_ERROR
+  : >"$encoder_log"
+  run_capture "$BASH_BIN" "$CLI" run
+  assert_eq 0 "$CAPTURE_STATUS" "incompatible NVENC API should use software encoding"
+  assert_contains "$(<"$recorder_log")" $'<-k>\n<h264>\n<-encoder>\n<cpu>' "API mismatch selected the unstable Vulkan fallback"
+  assert_not_contains "$(<"$encoder_log")" 'h264_vulkan' "API mismatch still probed Vulkan"
+  unset FAKE_NVENC_API_ERROR
 
   rm -f -- "$recorder_log"
   : >"$encoder_log"
@@ -614,6 +786,155 @@ test_recorder_captures_separate_audio_tracks() {
     "recorder should always capture desktop and microphone as separate tracks"
 }
 
+test_recorder_captures_application_tracks() {
+  local recorder_log="$CASE_DIR/recorder-arguments"
+  local output_dir="$CASE_DIR/replays"
+  local callback_path="$HOME/.local/bin/gsr-replay-callback"
+  local config="$XDG_CONFIG_HOME/gsr-replay/config"
+
+  FAKE_GSR_LOG="$recorder_log"
+  export FAKE_GSR_LOG
+  make_fake_recorder
+  mkdir -p "$(dirname -- "$callback_path")" || fail "could not create callback directory"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$callback_path"
+  chmod +x "$callback_path"
+  write_test_config screen 75 tracks true "$output_dir"
+  printf 'GSR_REPLAY_AUDIO_TRACKS=%s\n' 'Minecraft=app:java|app:Minecraft;Discord=app:WEBRTC VoiceEngine;Voice=default_input' >>"$config"
+
+  run_capture "$BASH_BIN" "$CLI" run
+  assert_eq 0 "$CAPTURE_STATUS" "recorder command with application tracks failed: $CAPTURE_OUTPUT"
+  assert_contains "$(<"$recorder_log")" $'<-a>\n<app:java|app:Minecraft>\n<-a>\n<app:WEBRTC VoiceEngine>\n<-a>\n<default_input>' \
+    "recorder should capture one track per configured source"
+
+  run_capture "$BASH_BIN" "$CLI" status
+  assert_contains "$CAPTURE_OUTPUT" 'separate tracks: Minecraft=' "status should list the configured tracks"
+
+  for bad in 'Minecraft' 'Mix=default_output' '=default_output' 'A=x;B=y;C=z;D=w;E=v;F=u;G=t;H=s;I=r' 'Bad;Name=app:x'; do
+    write_test_config screen 75 tracks true "$output_dir"
+    printf 'GSR_REPLAY_AUDIO_TRACKS=%s\n' "$bad" >>"$config"
+    run_capture "$BASH_BIN" "$CLI" run
+    assert_eq 1 "$CAPTURE_STATUS" "invalid audio tracks were accepted: $bad"
+    assert_contains "$CAPTURE_OUTPUT" 'Audio tracks must look like' "invalid tracks should explain the format: $bad"
+  done
+}
+
+test_callback_keeps_named_application_tracks() {
+  local installed_dir="$HOME/.local/bin"
+  local output_dir="$CASE_DIR/replays"
+  local replay_file="$output_dir/tracks.mp4"
+  local ffmpeg_log="$CASE_DIR/ffmpeg.log" config="$XDG_CONFIG_HOME/gsr-replay/config" end_time log
+
+  mkdir -p "$output_dir" "$installed_dir"
+  printf 'saved replay\n' >"$replay_file"
+  FAKE_FFMPEG_LOG="$ffmpeg_log"
+  FAKE_FFPROBE_AUDIO_STREAMS=3
+  FAKE_FFPROBE_TEMP_AUDIO_STREAMS=4
+  FAKE_FFPROBE_TEMP_FIRST_AUDIO_TITLE=Mix
+  export FAKE_FFMPEG_LOG FAKE_FFPROBE_AUDIO_STREAMS FAKE_FFPROBE_TEMP_AUDIO_STREAMS FAKE_FFPROBE_TEMP_FIRST_AUDIO_TITLE
+  make_fake_ffmpeg
+  make_fake_notify_send
+  cp "$CLI" "$installed_dir/gsr-replay"
+  cp "$CALLBACK" "$installed_dir/gsr-replay-callback"
+  chmod +x "$installed_dir/gsr-replay" "$installed_dir/gsr-replay-callback"
+  write_test_config screen 120 tracks false "$output_dir"
+  printf 'GSR_REPLAY_AUDIO_TRACKS=%s\n' 'Minecraft=app:java;Spotify=app:Spotifast;Voice=default_input' >>"$config"
+  end_time="$(stat -c %W -- "$replay_file")"
+  [[ "$end_time" =~ ^[0-9]+$ && "$end_time" -gt 0 ]] || end_time="$(stat -c %Y -- "$replay_file")"
+  printf '%s|%s\n' "$((end_time - 200))" desktop-only "$((end_time - 50))" desktop-with-microphone \
+    >"$XDG_CONFIG_HOME/gsr-replay/audio-state.log"
+  printf '%s|test\n' "$end_time" >"$XDG_CONFIG_HOME/gsr-replay/save-request-time"
+
+  run_capture "$installed_dir/gsr-replay-callback" "$replay_file"
+  assert_eq 0 "$CAPTURE_STATUS" "callback failed for a clip with application tracks: $CAPTURE_OUTPUT"
+  log="$(<"$ffmpeg_log")"
+  assert_contains "$log" 'amix=inputs=3' "every track should be mixed into the first track"
+  assert_contains "$log" "[0:a:2]volume='if(gt(between(t,70,120.0),0),1,0)'" "voice should follow the headphone intervals in the mix"
+  assert_contains "$log" $'<-map>\n<0:a>' "the recorded tracks should be kept"
+  assert_contains "$log" $'<-metadata:s:a:0>\n<title=Mix>' "the mix should be named"
+  assert_contains "$log" $'<-metadata:s:a:1>\n<title=Minecraft>' "tracks should carry their labels"
+  assert_contains "$log" $'<-metadata:s:a:3>\n<title=Voice>' "tracks should carry their labels"
+  [[ ! -e "$(dirname -- "$replay_file")/.tracks.mp4.gsr-replay-audio-pending" ]] || true
+
+  # A clip whose first track is already the mix is never processed again.
+  : >"$ffmpeg_log"
+  FAKE_FFPROBE_AUDIO_STREAMS=4
+  FAKE_FFPROBE_FIRST_AUDIO_TITLE=Mix
+  export FAKE_FFPROBE_AUDIO_STREAMS FAKE_FFPROBE_FIRST_AUDIO_TITLE
+  run_capture "$installed_dir/gsr-replay-callback" "$replay_file"
+  assert_eq 0 "$CAPTURE_STATUS" "callback failed for an already finalized clip: $CAPTURE_OUTPUT"
+  assert_eq '' "$(<"$ffmpeg_log")" "a finalized clip was processed again"
+}
+
+test_pinned_recorder() {
+  local binary="$CASE_DIR/pinned/gpu-screen-recorder" checksum
+  local recorder_log="$CASE_DIR/recorder.log" encoder_log="$CASE_DIR/encoder.log"
+  FAKE_GSR_LOG="$recorder_log"
+  FAKE_ENCODER_LOG="$encoder_log"
+  FAKE_GSR_VENDOR=nvidia
+  FAKE_GSR_CODECS=$'h264\nh264_software'
+  FAKE_FFMPEG_NVENC_STATUS=1
+  FAKE_NVENC_API_ERROR=true
+  export FAKE_GSR_LOG FAKE_ENCODER_LOG FAKE_GSR_VENDOR FAKE_GSR_CODECS FAKE_FFMPEG_NVENC_STATUS FAKE_NVENC_API_ERROR
+  make_fake_recorder
+  make_fake_encoder_ffmpeg
+  mkdir -m 700 "$CASE_DIR/pinned"
+  cp "$FAKE_BIN/gpu-screen-recorder" "$binary"
+  checksum="$(sha256sum "$binary")"; checksum="${checksum%% *}"
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  printf 'GSR_REPLAY_RECORDER=%s\nGSR_REPLAY_RECORDER_SHA256=%s\n' "$binary" "$checksum" >>"$XDG_CONFIG_HOME/gsr-replay/config"
+  mkdir -p "$HOME/.local/bin"
+  cp "$CALLBACK" "$HOME/.local/bin/gsr-replay-callback"
+  : >"$encoder_log"
+  run_capture "$BASH_BIN" "$CLI" run
+  assert_eq 0 "$CAPTURE_STATUS" "verified standalone recorder failed: $CAPTURE_OUTPUT"
+  assert_contains "$(<"$recorder_log")" $'<-k>\n<h264>' "standalone NVENC was not selected"
+  assert_not_contains "$(<"$recorder_log")" '<cpu>' "system FFmpeg disabled the standalone NVENC backend"
+  assert_eq '' "$(<"$encoder_log")" "standalone NVENC was checked against unrelated system FFmpeg"
+  printf '\n# changed binary\n' >>"$binary"
+  rm -f -- "$recorder_log"
+  run_capture "$BASH_BIN" "$CLI" run
+  assert_eq 1 "$CAPTURE_STATUS" "modified recorder passed integrity validation"
+  assert_contains "$CAPTURE_OUTPUT" 'checksum mismatch' "tampered recorder error is unclear"
+  [[ ! -f "$recorder_log" ]] || fail "tampered recorder was executed"
+  run_capture "$BASH_BIN" "$CLI" doctor
+  assert_eq 1 "$CAPTURE_STATUS" "doctor accepted a changed recorder"
+  [[ ! -f "$recorder_log" ]] || fail "doctor executed a changed recorder during its monitor probe"
+}
+
+test_pinned_recorder_paths() {
+  local binary="$CASE_DIR/pinned/gpu-screen-recorder" checksum config="$XDG_CONFIG_HOME/gsr-replay/config" variant
+  FAKE_GSR_LOG="$CASE_DIR/recorder.log"
+  export FAKE_GSR_LOG
+  make_fake_recorder
+  mkdir -m 700 "$CASE_DIR/pinned"
+  cp "$FAKE_BIN/gpu-screen-recorder" "$binary"
+  checksum="$(sha256sum "$binary")"; checksum="${checksum%% *}"
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  cp "$config" "$config.base"
+  for variant in relative missing-checksum symlink writable-file special-permissions writable-directory; do
+    cp "$config.base" "$config"
+    case "$variant" in
+      relative) printf 'GSR_REPLAY_RECORDER=pinned/gpu-screen-recorder\nGSR_REPLAY_RECORDER_SHA256=%s\n' "$checksum" >>"$config" ;;
+      missing-checksum) printf 'GSR_REPLAY_RECORDER=%s\n' "$binary" >>"$config" ;;
+      symlink)
+        ln -s "$binary" "$CASE_DIR/pinned/link"
+        printf 'GSR_REPLAY_RECORDER=%s\nGSR_REPLAY_RECORDER_SHA256=%s\n' "$CASE_DIR/pinned/link" "$checksum" >>"$config" ;;
+      *)
+        printf 'GSR_REPLAY_RECORDER=%s\nGSR_REPLAY_RECORDER_SHA256=%s\n' "$binary" "$checksum" >>"$config"
+        case "$variant" in
+          writable-file) chmod 777 "$binary" ;;
+          special-permissions) chmod 4755 "$binary" ;;
+          writable-directory) chmod 777 "$CASE_DIR/pinned" ;;
+        esac ;;
+    esac
+    run_capture "$BASH_BIN" "$CLI" run
+    assert_eq 1 "$CAPTURE_STATUS" "unsafe recorder path accepted: $variant"
+    [[ ! -e "$CASE_DIR/recorder.log" ]] || fail "unsafe recorder was executed: $variant"
+    chmod 755 "$binary"
+    chmod 700 "$CASE_DIR/pinned"
+  done
+}
+
 test_portal_recorder_arguments() {
   local recorder_log="$CASE_DIR/recorder-arguments"
   local output_dir="$CASE_DIR/portal-replays"
@@ -641,6 +962,8 @@ test_portal_recorder_arguments() {
     -bm cbr \
     -q '12345' \
     -k h264 \
+    -ipc "$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock" \
+    -restart-replay-on-save no \
     -fm cfr \
     -fallback-cpu-encoding yes \
     -sc "$callback_path" \
@@ -809,7 +1132,7 @@ test_save_active() {
   run_capture "$BASH_BIN" "$CLI" save
   assert_eq 0 "$CAPTURE_STATUS" "saving an active replay failed: $CAPTURE_OUTPUT"
   assert_eq 'Replay save requested.' "$CAPTURE_OUTPUT" "active save confirmation is incorrect"
-  assert_eq $'--user show gsr-replay.service --property=FragmentPath --value\n--user show gsr-replay.service --property=DropInPaths --value\n--user show gsr-replay-audio-monitor.service --property=FragmentPath --value\n--user show gsr-replay-audio-monitor.service --property=DropInPaths --value\n--user is-active --quiet gsr-replay.service\n--user kill --kill-whom=main --signal=SIGUSR1 gsr-replay.service' \
+  assert_eq $'--user show gsr-replay.service --property=FragmentPath --value\n--user show gsr-replay.service --property=DropInPaths --value\n--user show gsr-replay-audio-monitor.service --property=FragmentPath --value\n--user show gsr-replay-audio-monitor.service --property=DropInPaths --value\n--user show gsr-replay-resume-monitor.service --property=FragmentPath --value\n--user show gsr-replay-resume-monitor.service --property=DropInPaths --value\n--user is-active --quiet gsr-replay.service\n--user kill --kill-whom=main --signal=SIGUSR1 gsr-replay.service' \
     "$(<"$systemctl_log")" "active save sent incorrect systemctl commands"
   assert_eq '' "$(<"$notify_log")" "active save should wait for the completion notification"
 }
@@ -834,15 +1157,752 @@ test_save_inactive() {
   assert_eq 1 "$CAPTURE_STATUS" "saving an inactive replay should fail after starting it"
   assert_eq 'Error: Replay buffer was not running. It has been started; try again in a moment.' \
     "$CAPTURE_OUTPUT" "inactive save error is incorrect"
-  assert_eq $'--user show gsr-replay.service --property=FragmentPath --value\n--user show gsr-replay.service --property=DropInPaths --value\n--user show gsr-replay-audio-monitor.service --property=FragmentPath --value\n--user show gsr-replay-audio-monitor.service --property=DropInPaths --value\n--user is-active --quiet gsr-replay.service\n--user start gsr-replay.service' \
+  assert_eq $'--user show gsr-replay.service --property=FragmentPath --value\n--user show gsr-replay.service --property=DropInPaths --value\n--user show gsr-replay-audio-monitor.service --property=FragmentPath --value\n--user show gsr-replay-audio-monitor.service --property=DropInPaths --value\n--user show gsr-replay-resume-monitor.service --property=FragmentPath --value\n--user show gsr-replay-resume-monitor.service --property=DropInPaths --value\n--user is-active --quiet gsr-replay.service\n--user show gsr-replay.service --property=ActiveState --value\n--user reset-failed gsr-replay.service\n--user start gsr-replay.service' \
     "$(<"$systemctl_log")" "inactive save sent incorrect systemctl commands"
   expected_notify="$(printf '<%s>\n' \
     '--app-name=GSR Replay' \
     '--urgency=normal' \
     '--expire-time=5000' \
-    'Replay buffer is starting' \
-    'Try saving again in a moment.')"
+    'Replay buffer started' \
+    '')"
   assert_eq "$expected_notify" "$(<"$notify_log")" "inactive save notification is incorrect"
+}
+
+test_service_notifications() {
+  local action state title expected_notify notify_log="$CASE_DIR/notify.log"
+  FAKE_NOTIFY_LOG="$notify_log"
+  export FAKE_NOTIFY_LOG
+  make_fake_systemctl
+  make_fake_notify_send
+  install_expected_service
+  write_test_config screen 120 none true "$CASE_DIR/replays"
+  for action in start stop restart toggle; do
+    : >"$notify_log"
+    state=active
+    [[ "$action" != start ]] || state=inactive
+    FAKE_SYSTEMCTL_STATE="$state"
+    export FAKE_SYSTEMCTL_STATE
+    run_capture "$BASH_BIN" "$CLI" "$action"
+    assert_eq 0 "$CAPTURE_STATUS" "$action failed: $CAPTURE_OUTPUT"
+    case "$action" in
+      start | restart) title='Replay buffer started' ;;
+      stop | toggle) title='Replay buffer stopped' ;;
+    esac
+    expected_notify="$(printf '<%s>\n' '--app-name=GSR Replay' '--urgency=normal' '--expire-time=5000' "$title" '')"
+    assert_eq "$expected_notify" "$(<"$notify_log")" "$action notification must have only its title"
+  done
+  for action in start stop; do
+    : >"$notify_log"
+    FAKE_SYSTEMCTL_STATE=inactive
+    [[ "$action" != start ]] || FAKE_SYSTEMCTL_STATE=active
+    export FAKE_SYSTEMCTL_STATE
+    run_capture "$BASH_BIN" "$CLI" "$action"
+    assert_eq 0 "$CAPTURE_STATUS" "idempotent $action failed"
+    assert_eq '' "$(<"$notify_log")" "unchanged state sent a notification"
+  done
+  write_test_config screen 120 none false "$CASE_DIR/replays"
+  FAKE_SYSTEMCTL_STATE=inactive
+  export FAKE_SYSTEMCTL_STATE
+  run_capture "$BASH_BIN" "$CLI" start
+  assert_eq 0 "$CAPTURE_STATUS" "start with disabled notifications failed"
+  assert_eq '' "$(<"$notify_log")" "disabled notifications were ignored"
+  write_test_config screen 120 none true "$CASE_DIR/replays"
+  FAKE_SYSTEMCTL_ACTION_FAIL=start
+  export FAKE_SYSTEMCTL_ACTION_FAIL
+  run_capture "$BASH_BIN" "$CLI" start
+  assert_eq 1 "$CAPTURE_STATUS" "failed start was ignored"
+  assert_eq '' "$(<"$notify_log")" "failed start sent a success notification"
+}
+
+test_duration_changes() {
+  local config="$XDG_CONFIG_HOME/gsr-replay/config" systemctl_log="$CASE_DIR/systemctl.log"
+  local seconds state before
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  export FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  printf '# Keep this custom comment\n' >>"$config"
+  chmod 640 "$config"
+  mkdir -p "$CASE_DIR/replays"
+  printf 'saved clip\n' >"$CASE_DIR/replays/existing.mp4"
+  run_capture "$BASH_BIN" "$CLI" duration
+  assert_eq 0 "$CAPTURE_STATUS" "duration query failed"
+  assert_eq 600 "$CAPTURE_OUTPUT" "legacy configuration should default to the whole buffer"
+  for state in inactive active; do
+    FAKE_SYSTEMCTL_STATE="$state"
+    export FAKE_SYSTEMCTL_STATE
+    for seconds in 60 600; do
+      : >"$systemctl_log"
+      run_capture "$BASH_BIN" "$CLI" duration "$seconds"
+      assert_eq 0 "$CAPTURE_STATUS" "clip length update failed: $CAPTURE_OUTPUT"
+      assert_file_contains "$config" "GSR_REPLAY_CLIP_SECONDS=$seconds" "clip length not persisted"
+      assert_file_contains "$config" 'GSR_REPLAY_SECONDS=600' "buffer length changed"
+      assert_file_contains "$config" '# Keep this custom comment' "selection update removed comments"
+      assert_file_contains "$config" 'GSR_REPLAY_FPS=60' "selection update changed capture settings"
+      assert_eq 640 "$(stat -c %a "$config")" "selection update changed permissions"
+      assert_eq 'saved clip' "$(<"$CASE_DIR/replays/existing.mp4")" "selection changed a saved clip"
+      assert_eq '' "$(<"$systemctl_log")" "selection controlled the recorder"
+    done
+  done
+  before="$(<"$config")"
+  run_capture "$BASH_BIN" "$CLI" duration 00600
+  assert_eq 0 "$CAPTURE_STATUS" "decimal leading zeros were rejected"
+  assert_eq "$before" "$(<"$config")" "unchanged selection rewrote configuration"
+}
+
+test_duration_validation() {
+  local config="$XDG_CONFIG_HOME/gsr-replay/config" before value marker="$CASE_DIR/injected"
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  before="$(<"$config")"
+  for value in 1 601 86401 -60 invalid "a[\$(touch $marker)]"; do
+    run_capture "$BASH_BIN" "$CLI" duration "$value"
+    assert_eq 1 "$CAPTURE_STATUS" "invalid clip length was accepted: $value"
+    assert_eq "$before" "$(<"$config")" "invalid selection changed configuration"
+  done
+  [[ ! -e "$marker" ]] || fail "selection executed arithmetic syntax"
+  write_test_config screen 600 none false "$CASE_DIR/replays" ram 200000
+  before="$(<"$config")"
+  run_capture "$BASH_BIN" "$CLI" duration 60
+  assert_eq 1 "$CAPTURE_STATUS" "invalid oversized RAM buffer was accepted"
+  assert_eq "$before" "$(<"$config")" "invalid RAM buffer changed configuration"
+  mv "$config" "$config.target"
+  ln -s "$config.target" "$config"
+  run_capture "$BASH_BIN" "$CLI" duration 60
+  assert_eq 1 "$CAPTURE_STATUS" "symlinked configuration was overwritten"
+  [[ -L "$config" ]] || fail "selection replaced configuration symlink"
+  assert_eq "$before" "$(<"$config.target")" "selection changed symlink target"
+}
+
+test_duration_preserves_pending_saves() {
+  local config="$XDG_CONFIG_HOME/gsr-replay/config" request="$XDG_CONFIG_HOME/gsr-replay/save-request-time" before
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  printf '%s|pending\n' "$(date +%s)" >"$request"
+  before="$(<"$request")"
+  run_capture "$BASH_BIN" "$CLI" duration 60
+  assert_eq 0 "$CAPTURE_STATUS" "pending save blocked independent clip selection"
+  assert_file_contains "$config" 'GSR_REPLAY_CLIP_SECONDS=60' "clip selection was not persisted"
+  assert_eq "$before" "$(<"$request")" "selection modified a pending save"
+}
+
+test_duration_never_restarts() {
+  local config="$XDG_CONFIG_HOME/gsr-replay/config" systemctl_log="$CASE_DIR/systemctl.log"
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_ACTION_FAIL=restart
+  FAKE_SYSTEMCTL_FRAGMENT="$CASE_DIR/foreign.service"
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  export FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_ACTION_FAIL FAKE_SYSTEMCTL_FRAGMENT FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  : >"$systemctl_log"
+  run_capture "$BASH_BIN" "$CLI" duration 60
+  assert_eq 0 "$CAPTURE_STATUS" "selection depended on service control"
+  assert_file_contains "$config" 'GSR_REPLAY_CLIP_SECONDS=60' "selection was not stored"
+  assert_eq '' "$(<"$systemctl_log")" "selection inspected or restarted a recorder"
+}
+
+test_save_selected_length() {
+  local cli_log="$CASE_DIR/gsr-cli.log" systemctl_log="$CASE_DIR/systemctl.log" seconds expected
+  local request="$XDG_CONFIG_HOME/gsr-replay/save-request-time"
+  FAKE_GSR_CLI_LOG="$cli_log"
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  export FAKE_GSR_CLI_LOG FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  make_replay_socket
+  for seconds in 60 600; do
+    : >"$cli_log"
+    : >"$systemctl_log"
+    run_capture "$BASH_BIN" "$CLI" duration "$seconds"
+    assert_eq 0 "$CAPTURE_STATUS" "clip selection failed"
+    run_capture "$BASH_BIN" "$CLI" save
+    assert_eq 0 "$CAPTURE_STATUS" "selected save failed: $CAPTURE_OUTPUT"
+    expected="$(printf '<%s>\n' -ipc "$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock" save-replay "$seconds" restart-replay=false)"
+    assert_eq "$expected" "$(<"$cli_log")" "save requested the wrong trailing length or reset the buffer"
+    assert_not_contains "$(<"$systemctl_log")" '--user restart' "saving restarted the recorder"
+    assert_not_contains "$(<"$systemctl_log")" '--signal=SIGUSR1' "selected save fell back to full-buffer signal"
+    rm -f -- "$request"
+  done
+  : >"$cli_log"
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 0 "$CAPTURE_STATUS" "explicit save length failed"
+  assert_file_contains "$cli_log" '<60>' "explicit length did not override persisted selection"
+  rm -f -- "$request"
+  FAKE_GSR_CLI_FAIL=true
+  export FAKE_GSR_CLI_FAIL
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "failed IPC save was ignored"
+  [[ ! -e "$request" ]] || fail "failed IPC save left a blocking request"
+}
+
+test_save_socket_ownership() {
+  local cli_log="$CASE_DIR/gsr-cli.log" socket="$XDG_CONFIG_HOME/gsr-replay/runtime/recorder.sock"
+  FAKE_GSR_CLI_LOG="$cli_log"
+  FAKE_SYSTEMCTL_STATE=active
+  export FAKE_GSR_CLI_LOG FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  : >"$cli_log"
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "custom length silently saved the whole buffer without IPC"
+  [[ ! -e "$XDG_CONFIG_HOME/gsr-replay/save-request-time" ]] || fail "missing IPC left a save request"
+  make_replay_socket
+  FAKE_SYSTEMCTL_MAIN_PID=1
+  export FAKE_SYSTEMCTL_MAIN_PID
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "foreign process socket was accepted"
+  assert_contains "$CAPTURE_OUTPUT" 'does not belong to the managed recorder' "foreign socket error is unclear"
+  assert_eq '' "$(<"$cli_log")" "foreign socket was controlled"
+  FAKE_SYSTEMCTL_MAIN_PID="$SOCKET_PID"
+  export FAKE_SYSTEMCTL_MAIN_PID
+  mv "$socket" "$socket.target"
+  ln -s "$socket.target" "$socket"
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "symlinked IPC socket was accepted"
+  assert_eq '' "$(<"$cli_log")" "symlinked socket was controlled"
+}
+
+test_cancel_save() {
+  local request="$XDG_CONFIG_HOME/gsr-replay/save-request-time" log="$CASE_DIR/systemctl.log"
+  local file="$CASE_DIR/replays/previous.mp4" variant
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_STATE_FILE="$CASE_DIR/service-state"
+  FAKE_SYSTEMCTL_LOG="$log"
+  export FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_STATE_FILE FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  mkdir -p "$CASE_DIR/replays"
+  printf 'saved video\n' >"$file"
+  : >"$log"
+  run_capture "$BASH_BIN" "$CLI" cancel-save
+  assert_eq 0 "$CAPTURE_STATUS" "cancelling without a pending save failed"
+  assert_not_contains "$(<"$log")" ' stop ' "cancelling after completion stopped recording"
+  for variant in graceful stuck; do
+    rm -f -- "$XDG_CONFIG_HOME/gsr-replay/save-cancelled-time"
+    printf 'active\n' >"$FAKE_SYSTEMCTL_STATE_FILE"
+    # Old requests must remain cancellable even after the usual save timeout.
+    printf '%s|123:456\n' "$(( $(date +%s) - 700 ))" >"$request"
+    FAKE_CANCEL_HANG=false
+    [[ "$variant" != stuck ]] || FAKE_CANCEL_HANG=true
+    export FAKE_CANCEL_HANG
+    : >"$log"
+    run_capture "$BASH_BIN" "$CLI" status-json
+    assert_contains "$CAPTURE_OUTPUT" '"saving":true' "pending save is absent from widget status"
+    run_capture "$BASH_BIN" "$CLI" cancel-save
+    assert_eq 0 "$CAPTURE_STATUS" "pending save cancellation failed: $CAPTURE_OUTPUT"
+    [[ ! -e "$request" ]] || fail "cancellation left a pending request"
+    [[ -s "$XDG_CONFIG_HOME/gsr-replay/save-cancelled-time" ]] || fail "cancellation was not recorded"
+    assert_eq 'saved video' "$(<"$file")" "cancellation modified a saved clip"
+    assert_file_contains "$log" '--user --no-block stop gsr-replay.service' "cancellation did not stop the owned recorder"
+    if [[ "$variant" == stuck ]]; then
+      assert_file_contains "$log" '--user kill --kill-whom=all --signal=SIGKILL gsr-replay.service' "hung recorder was not terminated"
+    else
+      assert_not_contains "$(<"$log")" 'SIGKILL' "graceful cancellation force killed the recorder"
+    fi
+  done
+  printf '%s|123:456\n' "$(date +%s)" >"$request"
+  FAKE_SYSTEMCTL_FRAGMENT="$CASE_DIR/foreign.service"
+  export FAKE_SYSTEMCTL_FRAGMENT
+  : >"$log"
+  run_capture "$BASH_BIN" "$CLI" cancel-save
+  assert_eq 1 "$CAPTURE_STATUS" "cancellation accepted a shadowing recorder unit"
+  assert_not_contains "$(<"$log")" ' stop ' "cancellation stopped a foreign unit"
+  [[ -f "$request" ]] || fail "failed cancellation cleared the save request"
+}
+
+test_save_timeout_and_transitions() {
+  local request="$XDG_CONFIG_HOME/gsr-replay/save-request-time" log="$CASE_DIR/systemctl.log" state
+  FAKE_SYSTEMCTL_STATE=inactive
+  FAKE_SYSTEMCTL_LOG="$log"
+  export FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  for state in activating deactivating; do
+    FAKE_SYSTEMCTL_STATE="$state"
+    export FAKE_SYSTEMCTL_STATE
+    : >"$log"
+    run_capture "$BASH_BIN" "$CLI" save 60
+    assert_eq 1 "$CAPTURE_STATUS" "save overrode a recorder transition: $state"
+    assert_not_contains "$(<"$log")" '--user start ' "save started a transitioning recorder"
+    assert_not_contains "$(<"$log")" '--user reset-failed ' "save reset a transitioning recorder"
+  done
+  FAKE_SYSTEMCTL_STATE=active
+  export FAKE_SYSTEMCTL_STATE
+  make_replay_socket
+  cat >"$FAKE_BIN/timeout" <<'EOF'
+#!/usr/bin/env bash
+for argument in "$@"; do
+  [[ "$argument" != gsr-cli ]] || exit 124
+done
+exec /usr/bin/timeout "$@"
+EOF
+  chmod +x "$FAKE_BIN/timeout"
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "timed out save was reported as successful"
+  assert_contains "$CAPTURE_OUTPUT" 'request remains pending' "timeout discarded a potentially active request"
+  [[ -f "$request" ]] || fail "timeout removed the save request"
+  run_capture "$BASH_BIN" "$CLI" save 60
+  assert_eq 1 "$CAPTURE_STATUS" "timeout allowed an overlapping save"
+  assert_contains "$CAPTURE_OUTPUT" 'already in progress' "timeout request no longer blocks another save"
+}
+
+test_cancel_races_and_recovery() {
+  local request="$XDG_CONFIG_HOME/gsr-replay/save-request-time" lock="$XDG_CONFIG_HOME/gsr-replay/cancel-save.lock"
+  local log="$CASE_DIR/systemctl.log" old_record now
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_STATE_FILE="$CASE_DIR/service-state"
+  FAKE_SYSTEMCTL_LOG="$log"
+  export FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_STATE_FILE FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  printf 'active\n' >"$FAKE_SYSTEMCTL_STATE_FILE"
+  now="$(date +%s)"
+  old_record="$now|123:456"
+  printf '%s\n' "$old_record" >"$request"
+  exec 5>>"$lock"
+  flock 5
+  : >"$log"
+  run_capture "$BASH_BIN" "$CLI" cancel-save
+  assert_eq 1 "$CAPTURE_STATUS" "two cancellations were accepted concurrently"
+  assert_not_contains "$(<"$log")" ' stop ' "second cancellation controlled recording"
+  run_capture "$BASH_BIN" "$CLI" save
+  assert_eq 1 "$CAPTURE_STATUS" "save was accepted during cancellation"
+  assert_eq "$old_record" "$(<"$request")" "racing action replaced a pending request"
+  flock -u 5
+  exec 5>&-
+  FAKE_CANCEL_HANG=true
+  FAKE_MAINPID_CHANGE=true
+  export FAKE_CANCEL_HANG FAKE_MAINPID_CHANGE
+  : >"$log"
+  run_capture "$BASH_BIN" "$CLI" cancel-save
+  assert_eq 1 "$CAPTURE_STATUS" "changed recorder identity was ignored during cancellation"
+  assert_not_contains "$(<"$log")" 'SIGKILL' "cancellation force killed a replacement recorder"
+  assert_eq "$old_record" "$(<"$request")" "failed cancellation erased the save request"
+  rm -f -- "$request"
+  mkdir -p "$CASE_DIR/replays"
+  printf '%s|inferred\0signature\0' "$now" >"$CASE_DIR/replays/.clip.mp4.gsr-replay-audio-pending"
+  printf '%s\n' "$now" >"$XDG_CONFIG_HOME/gsr-replay/save-cancelled-time"
+  run_capture "$BASH_BIN" "$CLI" status-json
+  assert_contains "$CAPTURE_OUTPUT" '"saving":false' "cancelled recovery file kept the widget stuck saving"
+}
+
+test_status_starting() {
+  FAKE_SYSTEMCTL_STATE=activating
+  export FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  write_test_config screen 600 none false "$CASE_DIR/replays"
+  run_capture "$BASH_BIN" "$CLI" status-json
+  assert_eq 0 "$CAPTURE_STATUS" "starting status failed"
+  assert_contains "$CAPTURE_OUTPUT" '"class":"starting"' "starting recorder is not distinct from off"
+  assert_contains "$CAPTURE_OUTPUT" '"seconds":600,"clip_seconds":600' "buffer and clip lengths are missing"
+}
+
+test_manual_recovery_resets_start_limit() {
+  local systemctl_log="$CASE_DIR/systemctl.log" action
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  FAKE_SYSTEMCTL_STATE=failed
+  export FAKE_SYSTEMCTL_LOG FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 120 none false "$CASE_DIR/replays"
+
+  for action in start restart toggle save; do
+    : >"$systemctl_log"
+    run_capture "$BASH_BIN" "$CLI" "$action"
+    if [[ "$action" == save ]]; then
+      assert_eq 1 "$CAPTURE_STATUS" "first save after failure must ask for buffer footage"
+    else
+      assert_eq 0 "$CAPTURE_STATUS" "manual $action failed: $CAPTURE_OUTPUT"
+    fi
+    assert_contains "$(<"$systemctl_log")" \
+      $'--user reset-failed gsr-replay.service\n--user ' \
+      "manual $action did not release the start limit before controlling the recorder"
+  done
+
+  : >"$systemctl_log"
+  run_capture "$BASH_BIN" "$CLI" stop
+  assert_eq 0 "$CAPTURE_STATUS" "manual stop failed: $CAPTURE_OUTPUT"
+  assert_not_contains "$(<"$systemctl_log")" 'reset-failed' "stopping must not clear failure diagnostics"
+
+  : >"$systemctl_log"
+  FAKE_SYSTEMCTL_RESET_FAIL=true
+  export FAKE_SYSTEMCTL_RESET_FAIL
+  run_capture "$BASH_BIN" "$CLI" restart
+  assert_eq 1 "$CAPTURE_STATUS" "reset failure should prevent a manual restart"
+  assert_not_contains "$(<"$systemctl_log")" '--user restart ' "manual restart ignored a failed reset"
+}
+
+test_resume_recovers_active_buffer() {
+  local systemctl_log="$CASE_DIR/systemctl.log" request_file="$XDG_CONFIG_HOME/gsr-replay/save-request-time"
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  FAKE_BUSCTL_LOG="$CASE_DIR/busctl.log"
+  FAKE_BUSCTL_EVENTS='b false'
+  FAKE_SYSTEMCTL_STATE=active
+  export FAKE_SYSTEMCTL_LOG FAKE_BUSCTL_LOG FAKE_BUSCTL_EVENTS FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  make_fake_busctl
+  install_expected_service
+
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "a closed resume event stream must trigger reconnection"
+  count_occurrences "$(<"$systemctl_log")" '--user --no-block --job-mode=fail try-restart gsr-replay.service'
+  assert_eq 1 "$OCCURRENCES" "only the wake event should restart the recorder"
+  count_occurrences "$(<"$systemctl_log")" '--user reset-failed gsr-replay.service'
+  assert_eq 1 "$OCCURRENCES" "wake must reset the previous start limit"
+  assert_not_contains "$(<"$systemctl_log")" '--user start ' "resume must not start a stopped recorder"
+  assert_contains "$(<"$systemctl_log")" '--property=FragmentPath' "resume skipped unit validation"
+  assert_file_contains "$FAKE_BUSCTL_LOG" \
+    '--system --limit-messages=infinity wait org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager PrepareForSleep' \
+    "resume listener must subscribe to logind without privileged monitoring"
+
+  : >"$systemctl_log"
+  FAKE_BUSCTL_EVENTS=$'b true extra\nb false extra\nfalse\ns false'
+  export FAKE_BUSCTL_EVENTS
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq '' "$(<"$systemctl_log")" "sleep or malformed events must not control the recorder"
+
+  FAKE_BUSCTL_EVENTS='b false'
+  FAKE_SYSTEMCTL_FRAGMENT="$CASE_DIR/foreign.service"
+  export FAKE_BUSCTL_EVENTS FAKE_SYSTEMCTL_FRAGMENT
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_not_contains "$(<"$systemctl_log")" 'try-restart' "resume restarted a shadowing recorder unit"
+  unset FAKE_SYSTEMCTL_FRAGMENT
+
+  : >"$systemctl_log"
+  FAKE_RESUME_MONITOR_DROPINS="$CASE_DIR/foreign.conf"
+  export FAKE_RESUME_MONITOR_DROPINS
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_not_contains "$(<"$systemctl_log")" 'try-restart' "resume accepted a modified companion unit"
+
+  # Starting a fresh recorder must also release a save left pending by a hang.
+  write_test_config screen 120 none false "$CASE_DIR/replays"
+  printf '%s|stale\n' "$(date +%s)" >"$request_file"
+  mkdir -p "$HOME/.local/bin"
+  cp "$CALLBACK" "$HOME/.local/bin/gsr-replay-callback"
+  FAKE_GSR_LOG="$CASE_DIR/recorder.log"
+  export FAKE_GSR_LOG
+  make_fake_recorder
+  run_capture "$BASH_BIN" "$CLI" run
+  assert_eq 0 "$CAPTURE_STATUS" "fresh recorder failed: $CAPTURE_OUTPUT"
+  [[ ! -e "$request_file" ]] || fail "recovery left a stale save request blocking new clips"
+}
+
+test_sleep_releases_gpu_before_wake() {
+  FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
+  FAKE_SYSTEMCTL_STATE_FILE="$CASE_DIR/recorder-state"
+  FAKE_INHIBIT_LOG="$CASE_DIR/inhibitor.log"
+  FAKE_BUSCTL_EVENTS=$'b true\nb false'
+  export FAKE_SYSTEMCTL_LOG FAKE_SYSTEMCTL_STATE_FILE FAKE_INHIBIT_LOG FAKE_BUSCTL_EVENTS
+  printf 'active\n' >"$FAKE_SYSTEMCTL_STATE_FILE"
+  make_fake_systemctl
+  make_fake_busctl
+  install_expected_service
+
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "closed sleep event stream must reconnect: $CAPTURE_OUTPUT"
+  assert_eq $'acquired\nrecorder-stopped\nreleased\nacquired\nreleased' "$(<"$FAKE_INHIBIT_LOG")" \
+    "GPU must be released before releasing the sleep inhibitor; all inhibitors must be cleaned up"
+  assert_contains "$(<"$FAKE_SYSTEMCTL_LOG")" '--user kill --kill-whom=main --signal=SIGINT gsr-replay.service' \
+    "sleep must gracefully signal only the managed recorder"
+  assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" '--user stop ' "sleep must keep the wake monitor alive"
+  assert_contains "$(<"$FAKE_SYSTEMCTL_LOG")" '--user --no-block --job-mode=fail start gsr-replay.service' \
+    "a recorder stopped for sleep must start after wake"
+
+  # Explicit stop also stops the PartOf monitor and discards its resume intent.
+  : >"$FAKE_SYSTEMCTL_LOG"
+  FAKE_BUSCTL_EVENTS='b false'
+  export FAKE_BUSCTL_EVENTS
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" '--no-block' "a fresh monitor restarted an intentionally stopped recorder"
+
+  : >"$FAKE_SYSTEMCTL_LOG"
+  : >"$FAKE_INHIBIT_LOG"
+  printf 'active\n' >"$FAKE_SYSTEMCTL_STATE_FILE"
+  FAKE_BUSCTL_EVENTS='b true'
+  FAKE_SYSTEMCTL_SLEEP_KILL_FAIL=true
+  export FAKE_BUSCTL_EVENTS FAKE_SYSTEMCTL_SLEEP_KILL_FAIL
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "failed recorder shutdown must be reported"
+  assert_eq $'acquired\nreleased' "$(<"$FAKE_INHIBIT_LOG")" "failed shutdown leaked a sleep inhibitor"
+  assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" '--no-block' "failed shutdown queued an unrequested start"
+
+  : >"$FAKE_SYSTEMCTL_LOG"
+  FAKE_INHIBIT_FAIL=true
+  export FAKE_INHIBIT_FAIL
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "unavailable inhibitor must fail closed"
+  assert_contains "$CAPTURE_OUTPUT" 'Could not acquire the sleep delay lock' "inhibitor failure was not explained"
+  assert_eq '' "$(<"$FAKE_SYSTEMCTL_LOG")" "recorder was signalled without a sleep delay lock"
+}
+
+test_capture_waits_for_device() {
+  FAKE_CAPTURE_INFO_FILE="$CASE_DIR/capture-info"
+  FAKE_CAPTURE_SLEEP_LOG="$CASE_DIR/sleep.log"
+  FAKE_CAPTURE_PROBE_LOG="$CASE_DIR/probes.log"
+  FAKE_BUSCTL_SLEEP_STATE_FILE="$CASE_DIR/sleep-state"
+  FAKE_NVIDIA_RESUME_STATE_FILE="$CASE_DIR/nvidia-state"
+  FAKE_CAPTURE_READY_INFO=$'display_server|wayland\ncard_path|/dev/dri/card2\nDP-4|1920x1080'
+  export FAKE_CAPTURE_INFO_FILE FAKE_CAPTURE_SLEEP_LOG FAKE_CAPTURE_READY_INFO FAKE_CAPTURE_PROBE_LOG FAKE_BUSCTL_SLEEP_STATE_FILE FAKE_NVIDIA_RESUME_STATE_FILE
+  printf 'b false\n' >"$FAKE_BUSCTL_SLEEP_STATE_FILE"
+  printf 'inactive\n' >"$FAKE_NVIDIA_RESUME_STATE_FILE"
+  make_fake_recorder
+  make_fake_busctl
+  make_fake_systemctl
+  write_test_config DP-4 120 none false "$CASE_DIR/replays"
+  cat >"$FAKE_BIN/sleep" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_CAPTURE_SLEEP_LOG"
+count=$(wc -l <"$FAKE_CAPTURE_SLEEP_LOG")
+if [[ -n "${FAKE_CAPTURE_READY_AFTER:-}" ]] && ((count == FAKE_CAPTURE_READY_AFTER)); then
+  printf '%s\n' "$FAKE_CAPTURE_READY_INFO" >"$FAKE_CAPTURE_INFO_FILE"
+  printf 'b false\n' >"$FAKE_BUSCTL_SLEEP_STATE_FILE"
+  printf 'inactive\n' >"$FAKE_NVIDIA_RESUME_STATE_FILE"
+fi
+EOF
+  chmod +x "$FAKE_BIN/sleep"
+
+  printf 'display_server|wayland\ncard_path|\nDP-4|1920x1080\n' >"$FAKE_CAPTURE_INFO_FILE"
+  FAKE_CAPTURE_READY_AFTER=2
+  export FAKE_CAPTURE_READY_AFTER
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 0 "$CAPTURE_STATUS" "capture did not recover when its DRM card returned: $CAPTURE_OUTPUT"
+  assert_eq $'1\n1' "$(<"$FAKE_CAPTURE_SLEEP_LOG")" "capture did not wait for device recovery"
+  assert_eq $'probe\nprobe\nprobe' "$(<"$FAKE_CAPTURE_PROBE_LOG")" "capture readiness polling was incorrect"
+
+  : >"$FAKE_CAPTURE_SLEEP_LOG"
+  : >"$FAKE_CAPTURE_PROBE_LOG"
+  printf 'b true\n' >"$FAKE_BUSCTL_SLEEP_STATE_FILE"
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 0 "$CAPTURE_STATUS" "capture did not wait for logind to finish sleep"
+  assert_eq 'probe' "$(<"$FAKE_CAPTURE_PROBE_LOG")" "GPU was probed while logind was preparing sleep"
+  assert_eq $'1\n1' "$(<"$FAKE_CAPTURE_SLEEP_LOG")" "sleep state was not respected"
+
+  : >"$FAKE_CAPTURE_SLEEP_LOG"
+  : >"$FAKE_CAPTURE_PROBE_LOG"
+  printf 'activating\n' >"$FAKE_NVIDIA_RESUME_STATE_FILE"
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 0 "$CAPTURE_STATUS" "capture did not wait for NVIDIA resume to finish"
+  assert_eq 'probe' "$(<"$FAKE_CAPTURE_PROBE_LOG")" "GPU was probed before NVIDIA completed its restore"
+  assert_eq $'1\n1' "$(<"$FAKE_CAPTURE_SLEEP_LOG")" "NVIDIA restore state was not respected"
+
+  unset FAKE_CAPTURE_READY_AFTER
+  printf 'display_server|wayland\ncard_path|/dev/dri/card2\nDP-2|1920x1080\n' >"$FAKE_CAPTURE_INFO_FILE"
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 1 "$CAPTURE_STATUS" "capture accepted a missing configured monitor"
+  assert_contains "$CAPTURE_OUTPUT" 'Capture device or display is still unavailable' "missing display error is unclear"
+
+  printf '%s\n' "$FAKE_CAPTURE_READY_INFO" >"$FAKE_CAPTURE_INFO_FILE"
+  FAKE_GSR_INFO_STATUS=1
+  export FAKE_GSR_INFO_STATUS
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 1 "$CAPTURE_STATUS" "failed GPU probe was accepted despite its valid-looking output"
+  unset FAKE_GSR_INFO_STATUS
+
+  : >"$FAKE_CAPTURE_PROBE_LOG"
+  FAKE_BUSCTL_PROPERTY_FAIL=true
+  export FAKE_BUSCTL_PROPERTY_FAIL
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 1 "$CAPTURE_STATUS" "capture started with unknown sleep state"
+  assert_eq '' "$(<"$FAKE_CAPTURE_PROBE_LOG")" "GPU was probed despite unreadable sleep state"
+  unset FAKE_BUSCTL_PROPERTY_FAIL
+
+  write_test_config portal 120 none false "$CASE_DIR/replays"
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 0 "$CAPTURE_STATUS" "portal capture should not require a DRM monitor"
+  assert_eq '' "$(<"$FAKE_CAPTURE_PROBE_LOG")" "portal startup unnecessarily probed GPU capture"
+
+  write_test_config focused 120 none false "$CASE_DIR/replays"
+  printf 'display_server|x11\n' >"$FAKE_CAPTURE_INFO_FILE"
+  run_capture "$BASH_BIN" "$CLI" wait-for-capture
+  assert_eq 0 "$CAPTURE_STATUS" "X11 window capture should not require a DRM card"
+
+  assert_file_contains "$ROOT_DIR/systemd/gsr-replay.service" 'ExecStartPre=%h/.local/bin/gsr-replay wait-for-capture' \
+    "source service skips capture readiness"
+  assert_file_contains "$ROOT_DIR/packaging/arch/gsr-replay.service" 'ExecStartPre=/usr/bin/gsr-replay wait-for-capture' \
+    "packaged service skips capture readiness"
+}
+
+test_capture_waits_for_dpms() {
+  local drm_root="$CASE_DIR/drm" info_file="$CASE_DIR/capture-info" connector
+  connector="$drm_root/card2-DP-4"
+  mkdir -p "$connector" "$drm_root/card2-DP-2"
+  printf 'display_server|wayland\ncard_path|/dev/dri/card2\nDP-2|1920x1080\nDP-4|1920x1080\n' >"$info_file"
+  # Expanded by the isolated bash process, not by this test runner.
+  # shellcheck disable=SC2016
+  local check='source "$1" help >/dev/null; GSR_REPLAY_MONITOR="$4"; capture_is_ready "$(cat "$2")" "$3"'
+
+  printf 'enabled\n' >"$connector/enabled"
+  printf 'Off\n' >"$connector/dpms"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" DP-4
+  assert_eq 1 "$CAPTURE_STATUS" "DPMS-off display was accepted while another display was awake"
+
+  printf 'On\n' >"$connector/dpms"
+  printf 'disabled\n' >"$connector/enabled"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" DP-4
+  assert_eq 1 "$CAPTURE_STATUS" "disabled scanout was accepted despite DPMS reporting On"
+
+  printf 'enabled\n' >"$connector/enabled"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" DP-4
+  assert_eq 0 "$CAPTURE_STATUS" "capture did not recover after the display woke"
+
+  printf 'Off\n' >"$connector/dpms"
+  printf 'Off\n' >"$drm_root/card2-DP-2/dpms"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" screen
+  assert_eq 1 "$CAPTURE_STATUS" "whole-screen capture accepted only sleeping displays"
+  printf 'On\n' >"$drm_root/card2-DP-2/dpms"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" screen
+  assert_eq 0 "$CAPTURE_STATUS" "whole-screen capture rejected an awake display"
+
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$CASE_DIR/missing-sysfs" DP-4
+  assert_eq 0 "$CAPTURE_STATUS" "drivers without DPMS attributes lost the --info fallback"
+  printf 'display_server|x11\nDP-4|1920x1080\n' >"$info_file"
+  run_capture "$BASH_BIN" -c "$check" _ "$CLI" "$info_file" "$drm_root" DP-4
+  assert_eq 0 "$CAPTURE_STATUS" "X11 capture should not require matching DRM attributes"
+}
+
+test_capture_log_recovers_managed_recorder() {
+  local input="$CASE_DIR/recorder-stderr" error state override
+  error='gsr error: gsr_capture_kms_pre_capture: no drm found, capture will fail'
+  FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
+  FAKE_SYSTEMCTL_STATE=active
+  export FAKE_SYSTEMCTL_LOG FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  install_expected_service
+
+  printf '%s\n%s\n%s\n' "$error" "$error" 'gsr info: later message' >"$input"
+  run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+  assert_eq 0 "$CAPTURE_STATUS" "capture log monitor failed: $CAPTURE_OUTPUT"
+  count_occurrences "$(<"$FAKE_SYSTEMCTL_LOG")" '--user --no-block --job-mode=fail try-restart gsr-replay.service'
+  assert_eq 1 "$OCCURRENCES" "lost capture should request exactly one restart"
+  assert_contains "$CAPTURE_OUTPUT" "$error" "original recorder error was hidden"
+  assert_contains "$CAPTURE_OUTPUT" 'gsr info: later message' "logging stopped after recovery"
+  assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" 'reset-failed' "capture recovery must respect start limits"
+
+  for state in inactive deactivating failed activating; do
+    : >"$FAKE_SYSTEMCTL_LOG"
+    FAKE_SYSTEMCTL_STATE="$state"
+    run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+    assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" 'try-restart' "capture monitor changed a $state buffer"
+  done
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_MAIN_PID=456
+  export FAKE_SYSTEMCTL_MAIN_PID
+  : >"$FAKE_SYSTEMCTL_LOG"
+  run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+  assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" 'try-restart' "old or manual recorder restarted a different MainPID"
+  unset FAKE_SYSTEMCTL_MAIN_PID
+
+  for override in FAKE_SYSTEMCTL_FRAGMENT FAKE_SYSTEMCTL_DROPINS FAKE_AUDIO_MONITOR_DROPINS FAKE_RESUME_MONITOR_DROPINS; do
+    : >"$FAKE_SYSTEMCTL_LOG"
+    export "$override=$CASE_DIR/foreign"
+    run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+    assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" 'try-restart' "capture recovery accepted $override"
+    assert_contains "$CAPTURE_OUTPUT" 'gsr info: later message' "validation failure closed recorder stderr"
+    unset "$override"
+  done
+  install_expected_service
+  FAKE_SYSTEMCTL_RESTART_FAIL=true
+  export FAKE_SYSTEMCTL_RESTART_FAIL
+  run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+  assert_contains "$CAPTURE_OUTPUT" 'automatic recovery of the lost capture failed' "rejected restart was not reported"
+  assert_contains "$CAPTURE_OUTPUT" 'gsr info: later message' "rejected restart closed recorder stderr"
+
+  : >"$FAKE_SYSTEMCTL_LOG"
+  printf '%s\n' 'gsr info: update fps: 30, damage fps: 0' >"$input"
+  run_capture "$BASH_BIN" "$CLI" capture-log 123 <"$input"
+  assert_eq '' "$(<"$FAKE_SYSTEMCTL_LOG")" "healthy or static screen triggered service control"
+  assert_contains "$CAPTURE_OUTPUT" 'damage fps: 0' "healthy capture log was lost"
+}
+
+test_resume_recovers_failed_buffer() {
+  local systemctl_log="$CASE_DIR/systemctl.log" unit_dir unit
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  FAKE_BUSCTL_EVENTS='b false'
+  FAKE_SYSTEMCTL_STATE=failed
+  export FAKE_SYSTEMCTL_LOG FAKE_BUSCTL_EVENTS FAKE_SYSTEMCTL_STATE
+  make_fake_systemctl
+  make_fake_busctl
+  install_expected_service
+
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "closed wake stream must reconnect"
+  assert_contains "$(<"$systemctl_log")" \
+    $'--user reset-failed gsr-replay.service\n--user --no-block --job-mode=fail start gsr-replay.service' \
+    "failed recorder must get a fresh start budget and restart without replacing a pending stop"
+  assert_not_contains "$(<"$systemctl_log")" 'try-restart' "try-restart cannot recover failed units"
+
+  for unit_dir in systemd packaging/arch; do
+    unit="$(<"$ROOT_DIR/$unit_dir/gsr-replay-resume-monitor.service")"
+    assert_not_contains "$unit" 'BindsTo=' "wake monitor must survive a recorder failure"
+    assert_contains "$unit" 'PartOf=gsr-replay.service graphical-session.target' \
+      "wake monitor must stop on explicit user stop and logout"
+    unit="$(<"$ROOT_DIR/$unit_dir/gsr-replay.service")"
+    assert_contains "$unit" 'RestartSec=15' "device recovery retries are too closely spaced"
+    assert_contains "$unit" 'StartLimitBurst=10' "device recovery must allow slow wakeups"
+    assert_contains "$unit" 'RestartPreventExitStatus=78' "permanent failures must still stop retries"
+  done
+
+  : >"$systemctl_log"
+  FAKE_SYSTEMCTL_RESET_FAIL=true
+  export FAKE_SYSTEMCTL_RESET_FAIL
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 1 "$CAPTURE_STATUS" "reset failure must fail closed"
+  assert_not_contains "$(<"$systemctl_log")" '--no-block' "restart was queued after a failed reset"
+}
+
+test_resume_preserves_stopped_buffer() {
+  local systemctl_log="$CASE_DIR/systemctl.log" state
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  FAKE_BUSCTL_EVENTS=$'b true\nb false'
+  export FAKE_SYSTEMCTL_LOG FAKE_BUSCTL_EVENTS
+  make_fake_systemctl
+  make_fake_busctl
+  install_expected_service
+
+  for state in inactive deactivating unavailable; do
+    : >"$systemctl_log"
+    FAKE_SYSTEMCTL_STATE="$state"
+    export FAKE_SYSTEMCTL_STATE
+    run_capture "$BASH_BIN" "$CLI" resume-monitor
+    assert_eq 1 "$CAPTURE_STATUS" "a closed or unreadable event stream must reconnect"
+    assert_not_contains "$(<"$systemctl_log")" '--no-block' "wake controlled a $state recorder"
+    assert_not_contains "$(<"$systemctl_log")" 'reset-failed' "wake reset a $state recorder"
+  done
+}
+
+test_resume_diagnostics() {
+  FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_BUSCTL_WAIT_SUPPORTED=false
+  export FAKE_SYSTEMCTL_LOG FAKE_SYSTEMCTL_STATE FAKE_BUSCTL_WAIT_SUPPORTED
+  make_fake_systemctl
+  make_fake_busctl
+  install_expected_service
+  make_fake_recorder
+  make_fake_ffprobe
+  write_test_config portal 120 none false "$CASE_DIR/replays"
+  mkdir -p "$HOME/.local/bin"
+  cp "$CALLBACK" "$HOME/.local/bin/gsr-replay-callback"
+
+  run_capture "$BASH_BIN" "$CLI" resume-monitor
+  assert_eq 0 "$CAPTURE_STATUS" "old systemd should disable recovery without a restart loop"
+  assert_contains "$CAPTURE_OUTPUT" 'systemd 257 or newer' "unsupported recovery needs a clear explanation"
+  [[ ! -e "$FAKE_SYSTEMCTL_LOG" ]] || fail "unsupported recovery controlled the recorder"
+
+  run_capture "$BASH_BIN" "$CLI" doctor
+  assert_contains "$CAPTURE_OUTPUT" 'Resume recovery' "doctor omitted unavailable wake recovery"
+  assert_contains "$CAPTURE_OUTPUT" 'systemd 257 or newer' "doctor missed the missing busctl wait capability"
+
+  FAKE_BUSCTL_WAIT_SUPPORTED=true
+  FAKE_RESUME_MONITOR_STATE=failed
+  export FAKE_BUSCTL_WAIT_SUPPORTED FAKE_RESUME_MONITOR_STATE
+  run_capture "$BASH_BIN" "$CLI" doctor
+  assert_contains "$CAPTURE_OUTPUT" 'Monitor inactive' "doctor missed a stopped wake monitor"
 }
 
 test_callback_notifications() {
@@ -1186,6 +2246,37 @@ test_save_requests_are_serialized() {
   [[ ! -e "$request_file" ]] || fail "failed recorder signal left a blocking save request"
 }
 
+test_save_filename_collision() {
+  local clip="$CASE_DIR/replays/Replay_2001-02-03_04-05-06.mp4" variant
+  FAKE_SYSTEMCTL_STATE=active
+  FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
+  export FAKE_SYSTEMCTL_STATE FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  write_test_config screen 120 none false "$CASE_DIR/replays"
+  mkdir -p "$CASE_DIR/replays"
+  cat >"$FAKE_BIN/date" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == '+%Y-%m-%d_%H-%M-%S' ]]; then
+  printf '2001-02-03_04-05-06\n'
+else
+  exec /usr/bin/date "$@"
+fi
+EOF
+  chmod +x "$FAKE_BIN/date"
+  printf 'previous clip\n' >"$CASE_DIR/previous"
+  for variant in file symlink; do
+    if [[ "$variant" == file ]]; then cp "$CASE_DIR/previous" "$clip"; else ln -s "$CASE_DIR/previous" "$clip"; fi
+    run_capture "$BASH_BIN" "$CLI" save
+    assert_eq 1 "$CAPTURE_STATUS" "save accepted a colliding output: $variant"
+    assert_contains "$CAPTURE_OUTPUT" 'already exists for this second' "collision error is unclear"
+    assert_files_equal "$CASE_DIR/previous" "$clip" "previous clip was changed"
+    [[ ! -e "$XDG_CONFIG_HOME/gsr-replay/save-request-time" ]] || fail "collision left a save request"
+    assert_not_contains "$(<"$FAKE_SYSTEMCTL_LOG")" 'SIGUSR1' "collision still signalled the recorder"
+    rm -f -- "$clip"
+  done
+}
+
 test_state_lock_symlinks_are_rejected() {
   local staging="$CASE_DIR/staging" archive="$CASE_DIR/archive"
   local clip="$staging/clip.mp4" target="$CASE_DIR/do-not-touch"
@@ -1248,7 +2339,7 @@ test_waybar_json() {
 
   run_capture "$BASH_BIN" "$CLI" status-json
   assert_eq 0 "$CAPTURE_STATUS" "desktop-neutral JSON status failed: $CAPTURE_OUTPUT"
-  expected_status='{"text":"REC","alt":"active","tooltip":"Replay buffer is active\nDisplay: DP-\"1\\test\nBuffer: 2 minutes\nLeft-click: Save clip\nRight-click: Stop","class":"active"}'
+  expected_status='{"text":"REC","alt":"active","tooltip":"Replay buffer is active\nDisplay: DP-\"1\\test\nBuffer: 2 minutes\nLeft-click: Save clip\nRight-click: Stop","class":"active","seconds":120,"clip_seconds":120,"monitor":"DP-\"1\\test","resolution":"1280x720","fps":60,"saving":false}'
   assert_eq "$expected_status" "$CAPTURE_OUTPUT" "status-json changed its desktop-neutral text contract"
 
   FAKE_SYSTEMCTL_STATE=inactive
@@ -1339,7 +2430,8 @@ test_status_json_rejects_control_characters() {
 }
 
 test_recorder_uses_isolated_process_name() {
-  assert_file_contains "$CLI" 'exec -a gsr-replay-buffer gpu-screen-recorder' \
+  # shellcheck disable=SC2016 # Check the literal command in the script.
+  assert_file_contains "$CLI" 'exec -a gsr-replay-buffer "$RECORDER_COMMAND"' \
     "replay recorder does not use its isolated process identity"
 }
 
@@ -1827,11 +2919,92 @@ esac
 EOF
   chmod +x "$installed_cli"
   make_fake_systemctl
+  FAKE_SYSTEMCTL_FRAGMENT=/usr/lib/systemd/user/gsr-replay.service
+  FAKE_SYSTEMCTL_LOG="$CASE_DIR/systemctl.log"
+  export FAKE_SYSTEMCTL_FRAGMENT FAKE_SYSTEMCTL_LOG
 
   run_capture "$BASH_BIN" "$UNINSTALLER"
   assert_eq 0 "$CAPTURE_STATUS" "uninstaller rejected an older CLI without hotkey artifacts: $CAPTURE_OUTPUT"
   assert_contains "$CAPTURE_OUTPUT" 'Removed gsr-replay.' "uninstaller did not complete for an older CLI"
   [[ ! -e "$installed_cli" ]] || fail "uninstaller left the older CLI installed"
+  assert_eq '--user daemon-reload' "$(<"$FAKE_SYSTEMCTL_LOG")" \
+    "source uninstaller controlled a service without an owned unit file"
+}
+
+test_uninstall_validates_units_and_stop() {
+  local installed_bin="$HOME/.local/bin" variable
+  local systemctl_log="$CASE_DIR/systemctl.log" video="$CASE_DIR/replays/saved.mp4"
+  FAKE_SYSTEMCTL_LOG="$systemctl_log"
+  export FAKE_SYSTEMCTL_LOG
+  make_fake_systemctl
+  install_expected_service
+  mkdir -p "$installed_bin" "$(dirname -- "$video")"
+  cp "$CLI" "$installed_bin/gsr-replay"
+  cp "$CALLBACK" "$installed_bin/gsr-replay-callback"
+  write_test_config screen 120 none false "$CASE_DIR/replays"
+  printf 'saved clip\n' >"$video"
+
+  for variable in FAKE_SYSTEMCTL_FRAGMENT FAKE_AUDIO_MONITOR_FRAGMENT FAKE_RESUME_MONITOR_FRAGMENT \
+    FAKE_ARCHIVE_SERVICE_FRAGMENT FAKE_ARCHIVE_TIMER_FRAGMENT; do
+    : >"$systemctl_log"
+    printf -v "$variable" '%s' "$CASE_DIR/shadow.service"
+    export "${variable?}"
+    run_capture "$BASH_BIN" "$UNINSTALLER"
+    assert_eq 1 "$CAPTURE_STATUS" "uninstaller accepted shadowing unit $variable"
+    assert_contains "$CAPTURE_OUTPUT" 'expects' "unit validation failure is unclear"
+    assert_not_contains "$(<"$systemctl_log")" 'disable' "uninstaller disabled a unit before validating companions"
+    assert_not_contains "$(<"$systemctl_log")" '--user stop' "uninstaller stopped a shadowing unit"
+    [[ -x "$installed_bin/gsr-replay" ]] || fail "failed preflight removed the CLI"
+    unset "$variable"
+    FAKE_SYSTEMCTL_FRAGMENT="$XDG_CONFIG_HOME/systemd/user/gsr-replay.service"
+    export FAKE_SYSTEMCTL_FRAGMENT
+  done
+
+  : >"$systemctl_log"
+  FAKE_RESUME_MONITOR_DROPINS="$CASE_DIR/override.conf"
+  export FAKE_RESUME_MONITOR_DROPINS
+  run_capture "$BASH_BIN" "$UNINSTALLER"
+  assert_eq 1 "$CAPTURE_STATUS" "uninstaller accepted companion drop-ins"
+  assert_not_contains "$(<"$systemctl_log")" 'disable' "uninstaller controlled overridden units"
+  unset FAKE_RESUME_MONITOR_DROPINS
+
+  FAKE_SYSTEMCTL_STOP_FAIL=true
+  export FAKE_SYSTEMCTL_STOP_FAIL
+  run_capture "$BASH_BIN" "$UNINSTALLER"
+  assert_eq 1 "$CAPTURE_STATUS" "uninstaller ignored failure to stop the archiver"
+  [[ -x "$installed_bin/gsr-replay" ]] || fail "stop failure removed the CLI"
+  [[ -f "$FAKE_SYSTEMCTL_FRAGMENT" ]] || fail "stop failure removed the unit"
+  unset FAKE_SYSTEMCTL_STOP_FAIL FAKE_SYSTEMCTL_ACTION_FAIL
+
+  : >"$systemctl_log"
+  run_capture "$BASH_BIN" "$UNINSTALLER"
+  assert_eq 0 "$CAPTURE_STATUS" "valid uninstall failed: $CAPTURE_OUTPUT"
+  assert_contains "$(<"$systemctl_log")" '--user stop gsr-replay-archive.service' "uninstall left an archiver running"
+  assert_contains "$(<"$systemctl_log")" '--user stop gsr-replay-resume-monitor.service' "uninstall left wake recovery running"
+  [[ ! -e "$installed_bin/gsr-replay" ]] || fail "uninstall left the CLI installed"
+  [[ ! -e "$XDG_CONFIG_HOME/systemd/user/gsr-replay-resume-monitor.service" ]] || fail "uninstall left the wake unit installed"
+  [[ -f "$XDG_CONFIG_HOME/gsr-replay/config" ]] || fail "normal uninstall removed user configuration"
+  assert_file_contains "$video" 'saved clip' "uninstall lost a saved clip"
+}
+
+test_source_archive_includes_resume_units() {
+  local source_dir="$CASE_DIR/source" extracted="$CASE_DIR/extracted" archive
+  mkdir -p "$source_dir/packaging/arch" "$extracted"
+  cp -a "$ROOT_DIR"/{AGENTS.md,CHANGELOG.md,CONTRIBUTING.md,LICENSE,README.md,SECURITY.md,bin,systemd,tests,install.sh,uninstall.sh} "$source_dir/"
+  cp -a "$ROOT_DIR/packaging/arch/"{PKGBUILD,create-source-archive,gsr-replay.install,*.service,*.timer} "$source_dir/packaging/arch/"
+  run_capture "$BASH_BIN" "$source_dir/packaging/arch/create-source-archive"
+  assert_eq 0 "$CAPTURE_STATUS" "source archive creation failed: $CAPTURE_OUTPUT"
+  local -a archives=("$source_dir/packaging/arch"/gsr-replay-*.tar.gz)
+  assert_eq 1 "${#archives[@]}" "expected one source archive"
+  archive="${archives[0]}"
+  tar -xzf "$archive" --strip-components=1 -C "$extracted" || fail "could not extract source archive"
+  assert_files_equal "$ROOT_DIR/systemd/gsr-replay-resume-monitor.service" \
+    "$extracted/systemd/gsr-replay-resume-monitor.service" "release archive omits the user resume monitor"
+  assert_files_equal "$ROOT_DIR/packaging/arch/gsr-replay-resume-monitor.service" \
+    "$extracted/packaging/arch/gsr-replay-resume-monitor.service" "release archive omits the packaged resume monitor"
+  make_fake_systemctl
+  run_capture "$BASH_BIN" "$extracted/install.sh" --no-setup
+  assert_eq 0 "$CAPTURE_STATUS" "installing the source archive failed: $CAPTURE_OUTPUT"
 }
 
 test_install_no_setup() {
@@ -1841,6 +3014,7 @@ test_install_no_setup() {
   local installed_archive_service="$XDG_CONFIG_HOME/systemd/user/gsr-replay-archive.service"
   local installed_archive_timer="$XDG_CONFIG_HOME/systemd/user/gsr-replay-archive.timer"
   local installed_audio_monitor="$XDG_CONFIG_HOME/systemd/user/gsr-replay-audio-monitor.service"
+  local installed_resume_monitor="$XDG_CONFIG_HOME/systemd/user/gsr-replay-resume-monitor.service"
 
   : >"$systemctl_log"
   FAKE_SYSTEMCTL_LOG="$systemctl_log"
@@ -1865,6 +3039,7 @@ test_install_no_setup() {
   assert_files_equal "$ROOT_DIR/systemd/gsr-replay-archive.service" "$installed_archive_service" "installed archive service differs from the source"
   assert_files_equal "$ROOT_DIR/systemd/gsr-replay-archive.timer" "$installed_archive_timer" "installed archive timer differs from the source"
   assert_files_equal "$ROOT_DIR/systemd/gsr-replay-audio-monitor.service" "$installed_audio_monitor" "installed audio monitor differs from the source"
+  assert_files_equal "$ROOT_DIR/systemd/gsr-replay-resume-monitor.service" "$installed_resume_monitor" "installed resume monitor differs from the source"
   assert_eq '--user daemon-reload' "$(<"$systemctl_log")" "installer sent incorrect systemctl commands"
   [[ ! -e "$XDG_CONFIG_HOME/gsr-replay/config" ]] || fail "--no-setup unexpectedly created a replay config"
 }
@@ -1882,11 +3057,14 @@ run_test() {
 }
 
 printf 'TAP version 13\n'
-printf '1..40\n'
+printf '1..65\n'
 run_test 'help and version commands' test_help_and_version
 run_test 'recorder argument construction and audio omission' test_recorder_arguments
 run_test 'NVIDIA encoder failures fall back without restart loops' test_nvidia_encoder_fallbacks
+run_test 'pinned recorder uses its own NVENC backend and rejects altered binaries' test_pinned_recorder
+run_test 'pinned recorder rejects unsafe paths and permissions' test_pinned_recorder_paths
 run_test 'recorder captures separate desktop and microphone tracks' test_recorder_captures_separate_audio_tracks
+run_test 'recorder captures one track per configured application source' test_recorder_captures_application_tracks
 run_test 'portal recording restores its portal session' test_portal_recorder_arguments
 run_test 'config values are parsed as data without shell evaluation' test_config_values_are_data
 run_test 'configured output skips discovery and missing output keeps desktop defaults' test_output_directory_discovery
@@ -1896,13 +3074,35 @@ run_test 'output verification and doctor enforce required storage' test_output_v
 run_test 'missing configuration blocks every start path' test_missing_config_blocks_start_paths
 run_test 'saving an active replay signals the recorder' test_save_active
 run_test 'saving an inactive replay starts the service' test_save_inactive
+run_test 'service notifications reflect successful start and stop transitions' test_service_notifications
+run_test 'clip selection preserves the running ten-minute buffer' test_duration_changes
+run_test 'duration validation rejects unsafe inputs and storage requirements' test_duration_validation
+run_test 'duration changes preserve pending clip saves' test_duration_preserves_pending_saves
+run_test 'clip selection never inspects or restarts a recorder' test_duration_never_restarts
+run_test 'selected saves request the trailing length and preserve the buffer' test_save_selected_length
+run_test 'selected saves validate socket ownership and reject unsafe fallback' test_save_socket_ownership
+run_test 'save cancellation stops only the owned recorder and preserves saved clips' test_cancel_save
+run_test 'saves respect recorder transitions and retain timed out requests' test_save_timeout_and_transitions
+run_test 'cancellation guards process identity, concurrent requests, and recovery state' test_cancel_races_and_recovery
+run_test 'JSON distinguishes a starting recorder and clip length' test_status_starting
+run_test 'manual recovery resets exhausted start limits after validation' test_manual_recovery_resets_start_limit
+run_test 'resume recovers the recorder safely and releases stale saves' test_resume_recovers_active_buffer
+run_test 'sleep releases the managed GPU under an inhibitor and restores only prior recording' test_sleep_releases_gpu_before_wake
+run_test 'startup waits for logind, the DRM card, and the configured display' test_capture_waits_for_device
+run_test 'startup waits for DPMS and scanout on the selected DRM display' test_capture_waits_for_dpms
+run_test 'lost DRM capture recovers only the current validated running recorder' test_capture_log_recovers_managed_recorder
+run_test 'resume recovers failed recorders and resets exhausted start limits' test_resume_recovers_failed_buffer
+run_test 'resume leaves stopped and stopping recorders untouched' test_resume_preserves_stopped_buffer
+run_test 'doctor reports unsupported or inactive resume recovery' test_resume_diagnostics
 run_test 'callback notifications respect file and config state' test_callback_notifications
+run_test 'callback mixes application tracks first and keeps them named' test_callback_keeps_named_application_tracks
 run_test 'combined media probes reject invalid clips without replacing originals' test_saved_media_validation
 run_test 'due replay clips move safely to archive storage' test_delayed_replay_archiving
 run_test 'archive recovery is idempotent and removes stale partial files' test_archive_recovers_idempotently
 run_test 'archive validates staging storage and continues after per-file errors' test_archive_checks_source_and_continues
 run_test 'failed audio finalization is retried before archiving' test_audio_failure_is_retried_before_archive
 run_test 'replay save requests are serialized' test_save_requests_are_serialized
+run_test 'rapid saves preserve existing files and symlink targets' test_save_filename_collision
 run_test 'state lock symlinks are rejected without touching their targets' test_state_lock_symlinks_are_rejected
 run_test 'auxiliary systemd units reject shadowing fragments and drop-ins' test_auxiliary_units_are_validated
 run_test 'Waybar emits valid active, inactive, and failed JSON' test_waybar_json
@@ -1922,6 +3122,8 @@ run_test 'Hyprland hotkey install is idempotent and uninstall preserves existing
 run_test 'Hyprland reload failures roll back while repaired errors are accepted' test_hyprland_reload_rollback
 run_test 'malformed Hyprland hotkey markers fail without modification' test_malformed_hyprland_markers_are_preserved
 run_test 'uninstaller accepts older CLIs without hotkey artifacts' test_uninstall_accepts_older_cli
+run_test 'uninstall validates owned units, stops companions, and preserves recordings' test_uninstall_validates_units_and_stop
+run_test 'source archives include both resume units and remain installable' test_source_archive_includes_resume_units
 run_test 'install.sh --no-setup stays inside an isolated home' test_install_no_setup
 
 printf '# %d passed, %d failed\n' "$PASSED" "$FAILED"

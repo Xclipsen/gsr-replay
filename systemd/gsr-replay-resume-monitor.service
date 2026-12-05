@@ -1,0 +1,13 @@
+[Unit]
+Description=Recover GSR Replay after system resume
+Documentation=https://github.com/Xclipsen/gsr-replay
+# Survive recorder failures, but stop on explicit stop and session logout.
+PartOf=gsr-replay.service graphical-session.target
+After=gsr-replay.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gsr-replay resume-monitor
+Restart=on-failure
+RestartSec=5
+UMask=0077
