@@ -1,5 +1,9 @@
 # GSR Replay
 
+> **No longer maintained.** In December 2026 GSR Replay and its companion clip
+> editor were replaced by one new app, so this repository is archived. The code
+> below stays as it was; it still works, but it gets no fixes.
+
 A small, production-ready instant replay controller for [GPU Screen Recorder](https://git.dec05eba.com/gpu-screen-recorder/about/). It provides guided onboarding, a resilient systemd user service, desktop notifications, and optional Waybar and Hyprland integration.
 
 Omarchy 4 can consume the `status-json` command for native Quickshell integration without enabling the optional Waybar support.
