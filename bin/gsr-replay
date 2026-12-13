@@ -6,17 +6,27 @@ readonly SERVICE_NAME="gsr-replay.service"
 readonly ARCHIVE_SERVICE_NAME="gsr-replay-archive.service"
 readonly ARCHIVE_TIMER_NAME="gsr-replay-archive.timer"
 readonly AUDIO_MONITOR_SERVICE_NAME="gsr-replay-audio-monitor.service"
+readonly RESUME_MONITOR_SERVICE_NAME="gsr-replay-resume-monitor.service"
 readonly CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 readonly CONFIG_DIR="$CONFIG_HOME/gsr-replay"
 readonly CONFIG_FILE="$CONFIG_DIR/config"
 readonly AUDIO_STATE_LOG="$CONFIG_DIR/audio-state.log"
+# The first audio track of a clip recorded with separate tracks; its title also
+# marks the clip as finalized.
+readonly MIX_TRACK_TITLE="Mix"
 readonly SAVE_REQUEST_TIME_FILE="$CONFIG_DIR/save-request-time"
 readonly SAVE_REQUEST_LOCK_FILE="$CONFIG_DIR/save-request.lock"
+readonly SAVE_CANCELLED_TIME_FILE="$CONFIG_DIR/save-cancelled-time"
+readonly CANCEL_LOCK_FILE="$CONFIG_DIR/cancel-save.lock"
+readonly DURATION_LOCK_FILE="$CONFIG_DIR/duration.lock"
+readonly IPC_DIR="$CONFIG_DIR/runtime"
+readonly IPC_PATH="$IPC_DIR/recorder.sock"
 readonly MEDIA_LOCK_FILE="$CONFIG_DIR/archive.lock"
 readonly AUDIO_PENDING_SUFFIX=".gsr-replay-audio-pending"
 readonly ARCHIVE_PENDING_SUFFIX=".gsr-replay-archive-pending"
 readonly SAVE_REQUEST_TIMEOUT_SECONDS=600
 readonly SAVE_REQUEST_MATCH_WINDOW_SECONDS=120
+readonly SAVE_IPC_TIMEOUT_SECONDS=30
 CLI_PATH="$(realpath "${BASH_SOURCE[0]}")"
 readonly CLI_PATH
 if [[ "$CLI_PATH" == /usr/bin/* ]]; then
@@ -24,6 +34,7 @@ if [[ "$CLI_PATH" == /usr/bin/* ]]; then
   readonly ARCHIVE_SERVICE_PATH="/usr/lib/systemd/user/$ARCHIVE_SERVICE_NAME"
   readonly ARCHIVE_TIMER_PATH="/usr/lib/systemd/user/$ARCHIVE_TIMER_NAME"
   readonly AUDIO_MONITOR_SERVICE_PATH="/usr/lib/systemd/user/$AUDIO_MONITOR_SERVICE_NAME"
+  readonly RESUME_MONITOR_SERVICE_PATH="/usr/lib/systemd/user/$RESUME_MONITOR_SERVICE_NAME"
   readonly CALLBACK_PATH="/usr/lib/gsr-replay/gsr-replay-callback"
   readonly REINSTALL_HINT="Reinstall the gsr-replay package."
 else
@@ -31,6 +42,7 @@ else
   readonly ARCHIVE_SERVICE_PATH="$CONFIG_HOME/systemd/user/$ARCHIVE_SERVICE_NAME"
   readonly ARCHIVE_TIMER_PATH="$CONFIG_HOME/systemd/user/$ARCHIVE_TIMER_NAME"
   readonly AUDIO_MONITOR_SERVICE_PATH="$CONFIG_HOME/systemd/user/$AUDIO_MONITOR_SERVICE_NAME"
+  readonly RESUME_MONITOR_SERVICE_PATH="$CONFIG_HOME/systemd/user/$RESUME_MONITOR_SERVICE_NAME"
   readonly CALLBACK_PATH="$HOME/.local/bin/gsr-replay-callback"
   readonly REINSTALL_HINT="Re-run install.sh."
 fi
@@ -42,6 +54,10 @@ readonly MAX_RAM_BUFFER_MIB=8192
 HYPRLAND_RELOAD_ERROR=""
 RUNTIME_VIDEO_CODEC=""
 RUNTIME_VIDEO_ENCODER="gpu"
+NVENC_PROBE_ERROR=""
+RECORDER_COMMAND="gpu-screen-recorder"
+SLEEP_DELAY_FD=""
+SLEEP_DELAY_PID=""
 
 main() {
   local command="${1:-help}"
@@ -51,17 +67,23 @@ main() {
     setup) setup "$@" ;;
     start | stop | restart) service_command "$command" ;;
     toggle) toggle ;;
-    save) save_replay ;;
+    save) save_replay "$@" ;;
+    cancel-save) cancel_replay_save ;;
+    duration) replay_duration "$@" ;;
     status) status ;;
     doctor) doctor ;;
     config) show_config ;;
     run) run_recorder ;;
     saved) replay_saved "$@" ;;
-    status-json) status_json "REC" ;;
+    status-json) status_json "REC" true ;;
     waybar) status_json "●" ;;
     verify-output) verify_output "$@" ;;
     archive) archive_due_replays ;;
     audio-monitor) audio_state_monitor ;;
+    resume-monitor) resume_monitor ;;
+    sleep-delay) hold_sleep_delay ;;
+    wait-for-capture) wait_for_capture ;;
+    capture-log) monitor_capture_log "$@" ;;
     waybar-install) waybar_install_command "$@" ;;
     waybar-uninstall) waybar_uninstall_command "$@" ;;
     hotkeys-install) hotkeys_install_command "$@" ;;
@@ -86,7 +108,9 @@ Commands:
   stop               Stop the replay buffer
   restart            Restart the replay buffer
   toggle              Start or stop the replay buffer
-  save                Save the current replay buffer
+  save [seconds]      Save the last selected seconds from the replay buffer
+  cancel-save         Abort a pending save by stopping the replay buffer
+  duration [seconds]  Read or change saved clip length without restarting
   status              Show service and recording configuration
   doctor              Check dependencies and configuration
   config              Print the configuration file
@@ -110,10 +134,14 @@ set_defaults() {
   GSR_REPLAY_MONITOR="${GSR_REPLAY_MONITOR:-screen}"
   GSR_REPLAY_RESOLUTION="${GSR_REPLAY_RESOLUTION:-1920x1080}"
   GSR_REPLAY_FPS="${GSR_REPLAY_FPS:-30}"
-  GSR_REPLAY_SECONDS="${GSR_REPLAY_SECONDS:-360}"
+  GSR_REPLAY_SECONDS="${GSR_REPLAY_SECONDS:-600}"
+  GSR_REPLAY_CLIP_SECONDS="${GSR_REPLAY_CLIP_SECONDS:-}"
   GSR_REPLAY_AUDIO="${GSR_REPLAY_AUDIO:-default_output}"
+  GSR_REPLAY_AUDIO_TRACKS="${GSR_REPLAY_AUDIO_TRACKS:-}"
   GSR_REPLAY_BITRATE="${GSR_REPLAY_BITRATE:-15000}"
   GSR_REPLAY_CODEC="${GSR_REPLAY_CODEC:-auto}"
+  GSR_REPLAY_RECORDER="${GSR_REPLAY_RECORDER:-}"
+  GSR_REPLAY_RECORDER_SHA256="${GSR_REPLAY_RECORDER_SHA256:-}"
   GSR_REPLAY_STORAGE="${GSR_REPLAY_STORAGE:-ram}"
   GSR_REPLAY_DIR="${GSR_REPLAY_DIR:-${GSR_REPLAY_DEFAULT_DIR:-}}"
   GSR_REPLAY_REQUIRED_FS_UUID="${GSR_REPLAY_REQUIRED_FS_UUID:-${GSR_REPLAY_DEFAULT_FS_UUID:-}}"
@@ -139,7 +167,7 @@ load_config() {
     while IFS='=' read -r key value || [[ -n "$key" ]]; do
       [[ -z "$key" || "$key" == \#* ]] && continue
       case "$key" in
-        GSR_REPLAY_MONITOR | GSR_REPLAY_RESOLUTION | GSR_REPLAY_FPS | GSR_REPLAY_SECONDS | GSR_REPLAY_AUDIO | GSR_REPLAY_BITRATE | GSR_REPLAY_CODEC | GSR_REPLAY_STORAGE | GSR_REPLAY_DIR | GSR_REPLAY_REQUIRED_FS_UUID | GSR_REPLAY_ARCHIVE_DIR | GSR_REPLAY_ARCHIVE_AFTER_SECONDS | GSR_REPLAY_ARCHIVE_REQUIRED_FS_UUID | GSR_REPLAY_NOTIFICATIONS | GSR_REPLAY_WAYBAR_CONFIG | GSR_REPLAY_WAYBAR_STYLE | GSR_REPLAY_WAYBAR_POSITION | GSR_REPLAY_WAYBAR_ENABLED | GSR_REPLAY_HYPRLAND_CONFIG | GSR_REPLAY_HYPRLAND_TOGGLE_BIND | GSR_REPLAY_HYPRLAND_SAVE_BIND | GSR_REPLAY_HYPRLAND_ENABLED)
+        GSR_REPLAY_MONITOR | GSR_REPLAY_RESOLUTION | GSR_REPLAY_FPS | GSR_REPLAY_SECONDS | GSR_REPLAY_CLIP_SECONDS | GSR_REPLAY_AUDIO | GSR_REPLAY_AUDIO_TRACKS | GSR_REPLAY_BITRATE | GSR_REPLAY_CODEC | GSR_REPLAY_RECORDER | GSR_REPLAY_RECORDER_SHA256 | GSR_REPLAY_STORAGE | GSR_REPLAY_DIR | GSR_REPLAY_REQUIRED_FS_UUID | GSR_REPLAY_ARCHIVE_DIR | GSR_REPLAY_ARCHIVE_AFTER_SECONDS | GSR_REPLAY_ARCHIVE_REQUIRED_FS_UUID | GSR_REPLAY_NOTIFICATIONS | GSR_REPLAY_WAYBAR_CONFIG | GSR_REPLAY_WAYBAR_STYLE | GSR_REPLAY_WAYBAR_POSITION | GSR_REPLAY_WAYBAR_ENABLED | GSR_REPLAY_HYPRLAND_CONFIG | GSR_REPLAY_HYPRLAND_TOGGLE_BIND | GSR_REPLAY_HYPRLAND_SAVE_BIND | GSR_REPLAY_HYPRLAND_ENABLED)
           printf -v "$key" '%s' "$value"
           [[ "$key" != GSR_REPLAY_DIR ]] || output_configured=true
           ;;
@@ -153,6 +181,8 @@ load_config() {
   fi
   GSR_REPLAY_DIR="$(expand_home "$GSR_REPLAY_DIR")"
   GSR_REPLAY_ARCHIVE_DIR="$(expand_home "$GSR_REPLAY_ARCHIVE_DIR")"
+  GSR_REPLAY_CLIP_SECONDS="${GSR_REPLAY_CLIP_SECONDS:-$GSR_REPLAY_SECONDS}"
+  RECORDER_COMMAND="${GSR_REPLAY_RECORDER:-gpu-screen-recorder}"
   apply_enforced_output
 }
 
@@ -192,6 +222,201 @@ expand_home() {
   fi
 }
 
+resume_events_supported() {
+  local busctl_help
+  command -v busctl >/dev/null 2>&1 || return 1
+  busctl_help="$(LC_ALL=C busctl --help 2>/dev/null)" || return 1
+  [[ "$busctl_help" == *'wait [SERVICE]'* ]]
+}
+
+hold_sleep_delay() {
+  # systemd-inhibit owns the lock until this child receives a release line.
+  printf 'ready\n'
+  local _release
+  IFS= read -r _release || true
+}
+
+acquire_sleep_delay() {
+  [[ -z "$SLEEP_DELAY_PID" ]] || return 0
+  local input_fd output_fd ready
+  coproc REPLAY_SLEEP_DELAY {
+    exec systemd-inhibit --no-ask-password --what=sleep --mode=delay --who='GSR Replay' \
+      --why='Release the replay GPU before sleep' "$CLI_PATH" sleep-delay
+  }
+  SLEEP_DELAY_PID="$REPLAY_SLEEP_DELAY_PID"
+  input_fd="${REPLAY_SLEEP_DELAY[1]}"
+  output_fd="${REPLAY_SLEEP_DELAY[0]}"
+  exec {SLEEP_DELAY_FD}>&"$input_fd"
+  exec {input_fd}>&-
+  if ! IFS= read -r -t 3 ready <&"$output_fd" || [[ "$ready" != ready ]]; then
+    exec {output_fd}<&-
+    kill "$SLEEP_DELAY_PID" 2>/dev/null || true
+    release_sleep_delay
+    printf 'Could not acquire the sleep delay lock.\n' >&2
+    return 1
+  fi
+  exec {output_fd}<&-
+}
+
+release_sleep_delay() {
+  if [[ -n "$SLEEP_DELAY_FD" ]]; then
+    # A line, rather than EOF, also works when a short-lived child inherited
+    # the pipe descriptor. Only this monitor's inhibitor is released.
+    (printf '\n' >&"$SLEEP_DELAY_FD") 2>/dev/null || true
+    exec {SLEEP_DELAY_FD}>&-
+    SLEEP_DELAY_FD=""
+  fi
+  if [[ -n "$SLEEP_DELAY_PID" ]]; then
+    wait "$SLEEP_DELAY_PID" 2>/dev/null || true
+    SLEEP_DELAY_PID=""
+  fi
+}
+
+prepare_recorder_for_sleep() {
+  local state attempt
+  verify_service_unit
+  state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)" || return 1
+  case "$state" in
+    active | reloading)
+      printf 'System preparing for sleep; releasing the replay GPU.\n'
+      # Signal the managed recorder, not a stop job: PartOf must keep this
+      # monitor alive to remember that the buffer should return after wake.
+      systemctl --user kill --kill-whom=main --signal=SIGINT "$SERVICE_NAME" || return 1
+      RESUME_AFTER_SLEEP=true
+      for ((attempt = 0; attempt < 20; attempt += 1)); do
+        state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)" || return 1
+        [[ "$state" == active || "$state" == reloading || "$state" == deactivating ]] || return 0
+        sleep 0.1
+      done
+      printf 'Recorder shutdown is still pending; wake recovery will retry.\n' >&2
+      ;;
+    activating)
+      # ExecStartPre waits for logind to finish sleep before touching the GPU.
+      RESUME_AFTER_SLEEP=true
+      ;;
+  esac
+}
+
+resume_monitor() {
+  require_command systemctl
+  require_command stdbuf
+  require_command systemd-inhibit
+  local event state
+  if ! resume_events_supported; then
+    printf 'Automatic replay recovery after suspend requires systemd 257 or newer.\n' >&2
+    return 0
+  fi
+  RESUME_AFTER_SLEEP=false
+  trap release_sleep_delay EXIT
+  trap 'exit 0' HUP INT TERM
+
+  # Subscribe as a regular bus client: busctl monitor requires privileges on
+  # the system bus. Line buffering delivers wake events immediately.
+  local events_fd
+  exec {events_fd}< <(stdbuf -oL busctl --system --limit-messages=infinity wait \
+    org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager PrepareForSleep)
+  acquire_sleep_delay || return 1
+  while IFS= read -r event; do
+    case "$event" in
+      'b true')
+        prepare_recorder_for_sleep || return 1
+        release_sleep_delay
+        continue
+        ;;
+      'b false') acquire_sleep_delay || return 1 ;;
+      *) continue ;;
+    esac
+    verify_service_unit
+    state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)" || return 1
+    case "$state" in
+      active | activating | reloading | failed) ;;
+      inactive) [[ "$RESUME_AFTER_SLEEP" == true ]] || continue ;;
+      *) continue ;;
+    esac
+    printf 'System resumed; rebuilding the replay buffer.\n'
+    # A previous device failure or several quick sleep cycles must not exhaust
+    # the next wake's recovery attempts. PartOf stops this monitor on user stop.
+    systemctl --user reset-failed "$SERVICE_NAME" || return 1
+    # This companion is restarted with the recorder. Do not wait on our own
+    # shutdown job. A failed service needs start; try-restart ignores it.
+    if [[ "$state" == failed || "$state" == inactive ]]; then
+      systemctl --user --no-block --job-mode=fail start "$SERVICE_NAME" || return 1
+    else
+      systemctl --user --no-block --job-mode=fail try-restart "$SERVICE_NAME" || return 1
+    fi
+    RESUME_AFTER_SLEEP=false
+  done <&"$events_fd"
+  return 1
+}
+
+capture_is_ready() {
+  local info="$1" drm_root="${2:-/sys/class/drm}" display_server card name resolution
+  display_server="$(recorder_info_value "$info" display_server || true)"
+  [[ "$display_server" == x11 || "$display_server" == wayland ]] || return 1
+  if [[ "$display_server" == wayland ]]; then
+    card="$(recorder_info_value "$info" card_path || true)"
+    [[ "$card" =~ ^/dev/dri/card[0-9]+$ ]] || return 1
+  fi
+  [[ "$GSR_REPLAY_MONITOR" != focused ]] || return 0
+  [[ "$GSR_REPLAY_MONITOR" =~ ^[0-9]+$ ]] && return 0
+  while IFS='|' read -r name resolution; do
+    [[ "$resolution" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] || continue
+    if [[ "$display_server" == wayland ]]; then
+      # A connected monitor can still have its scanout disabled by DPMS.
+      # Some drivers omit these attributes; retain --info as the fallback.
+      drm_connector_is_ready "$drm_root/${card##*/}-$name" || continue
+    fi
+    case "$GSR_REPLAY_MONITOR" in
+      screen | screen-direct | screen-direct-force) return 0 ;;
+    esac
+    [[ "$name" == "$GSR_REPLAY_MONITOR" ]] && return 0
+  done <<<"$info"
+  return 1
+}
+
+drm_connector_is_ready() {
+  local connector="$1" attribute value
+  for attribute in enabled dpms; do
+    [[ -e "$connector/$attribute" ]] || continue
+    IFS= read -r value <"$connector/$attribute" || return 1
+    case "$attribute:$value" in
+      enabled:enabled | dpms:On) ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+wait_for_capture() {
+  require_config
+  load_config
+  validate_config
+  require_recorder
+  require_command timeout
+  require_command busctl
+  require_command systemctl
+  local info sleeping driver_state attempt
+  for ((attempt = 0; attempt < 30; attempt += 1)); do
+    sleeping="$(busctl --system --timeout=2 get-property org.freedesktop.login1 \
+      /org/freedesktop/login1 org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null)" || sleeping='b true'
+    # Some NVIDIA packages finish their restore service after logind emits
+    # PrepareForSleep(false). Do not race that restore with a new GPU context.
+    driver_state=inactive
+    if [[ "$sleeping" == 'b false' ]]; then
+      driver_state="$(systemctl --system show nvidia-resume.service --property=ActiveState --value 2>/dev/null || true)"
+    fi
+    if [[ "$sleeping" == 'b false' && "$driver_state" != activating && "$driver_state" != deactivating ]]; then
+      [[ "$GSR_REPLAY_MONITOR" != portal ]] || return 0
+      if info="$(LC_ALL=C timeout --kill-after=1 2 "$RECORDER_COMMAND" --info 2>/dev/null)" && capture_is_ready "$info"; then
+        return 0
+      fi
+    fi
+    ((attempt != 0)) || printf 'Waiting for the capture device and display to become available.\n'
+    sleep 1
+  done
+  die "Capture device or display is still unavailable; the service will retry."
+}
+
 active_default_audio_mode() {
   command -v pactl >/dev/null 2>&1 || return 1
   local default_sink sink_list line sink_name=""
@@ -217,7 +442,7 @@ audio_state_monitor() {
   require_config
   load_config
   validate_config
-  [[ "$GSR_REPLAY_AUDIO" == "default_output" ]] || return 0
+  [[ "$GSR_REPLAY_AUDIO" == "default_output" || "$GSR_REPLAY_AUDIO" == "tracks" ]] || return 0
   require_command pactl
   require_command sync
   mkdir -p "$CONFIG_DIR"
@@ -252,14 +477,20 @@ validate_config() {
   [[ "$GSR_REPLAY_RESOLUTION" =~ ^[0-9]+x[0-9]+$ ]] || die "Resolution must look like 1920x1080."
   validate_integer "Frame rate" "$GSR_REPLAY_FPS" 1 240
   validate_integer "Replay duration" "$GSR_REPLAY_SECONDS" 2 86400
+  validate_clip_duration "$GSR_REPLAY_CLIP_SECONDS"
   validate_integer "Archive delay" "$GSR_REPLAY_ARCHIVE_AFTER_SECONDS" 60 604800
   validate_integer "Video bitrate" "$GSR_REPLAY_BITRATE" 500 200000
   [[ "$GSR_REPLAY_CODEC" =~ ^(auto|h264|hevc|av1|vp8|vp9|hevc_hdr|av1_hdr|hevc_10bit|av1_10bit)$ ]] || die "Unsupported video codec: $GSR_REPLAY_CODEC"
+  validate_recorder_setting
   [[ "$GSR_REPLAY_STORAGE" == "ram" || "$GSR_REPLAY_STORAGE" == "disk" ]] || die "Replay storage must be ram or disk."
   [[ "$GSR_REPLAY_NOTIFICATIONS" == "true" || "$GSR_REPLAY_NOTIFICATIONS" == "false" ]] || die "Notifications must be true or false."
   [[ "$GSR_REPLAY_WAYBAR_ENABLED" == "true" || "$GSR_REPLAY_WAYBAR_ENABLED" == "false" ]] || die "Waybar integration must be true or false."
   [[ "$GSR_REPLAY_HYPRLAND_ENABLED" == "true" || "$GSR_REPLAY_HYPRLAND_ENABLED" == "false" ]] || die "Hyprland hotkeys must be true or false."
   validate_text "Audio source" "$GSR_REPLAY_AUDIO"
+  validate_text "Audio tracks" "$GSR_REPLAY_AUDIO_TRACKS"
+  if [[ "$GSR_REPLAY_AUDIO" == "tracks" ]]; then
+    parse_audio_tracks "$GSR_REPLAY_AUDIO_TRACKS" || die "Audio tracks must look like 'Game=app:java;Voice=default_input' (1-8 tracks, labels of letters, digits, spaces, '.', '_' or '-')."
+  fi
   validate_text "Replay output directory" "$GSR_REPLAY_DIR"
   validate_text "Replay archive directory" "$GSR_REPLAY_ARCHIVE_DIR"
   validate_text "Hyprland config path" "$GSR_REPLAY_HYPRLAND_CONFIG"
@@ -278,6 +509,40 @@ validate_config() {
   if [[ "$GSR_REPLAY_STORAGE" == "ram" ]] && (( $(estimated_buffer_mib) > MAX_RAM_BUFFER_MIB )); then
     die "The estimated RAM buffer exceeds ${MAX_RAM_BUFFER_MIB} MiB. Choose disk storage or lower the duration/bitrate."
   fi
+}
+
+validate_recorder_setting() {
+  if [[ -z "$GSR_REPLAY_RECORDER" ]]; then
+    [[ -z "$GSR_REPLAY_RECORDER_SHA256" ]] || die "Recorder checksum requires an explicit recorder path."
+    return 0
+  fi
+  validate_text "Recorder path" "$GSR_REPLAY_RECORDER"
+  [[ "$GSR_REPLAY_RECORDER" == /* ]] || die "Recorder path must be absolute."
+  [[ "$GSR_REPLAY_RECORDER_SHA256" =~ ^[[:xdigit:]]{64}$ ]] || die "Custom recorder requires a SHA-256 checksum."
+}
+
+require_recorder() {
+  validate_recorder_setting
+  require_command "$RECORDER_COMMAND"
+  [[ -n "$GSR_REPLAY_RECORDER" ]] || return 0
+  require_command sha256sum
+  local path="$GSR_REPLAY_RECORDER" owner mode digest parent
+  [[ -f "$path" && -x "$path" && ! -L "$path" ]] || die "Custom recorder must be a regular executable, not a symlink."
+  [[ "$(realpath -e -- "$path")" == "$path" ]] || die "Custom recorder path must be canonical without symlinks."
+  owner="$(stat -c %u -- "$path")"
+  mode="$(stat -c %a -- "$path")"
+  [[ "$owner" == "$EUID" || "$owner" == 0 ]] || die "Custom recorder has an untrusted owner."
+  (( (8#$mode & 07022) == 0 )) || die "Custom recorder must not have special permissions or be writable by other users."
+  parent="$(dirname -- "$path")"
+  mode="$(stat -c %a -- "$parent")"
+  (( (8#$mode & 0022) == 0 )) || die "Custom recorder directory must not be writable by other users."
+  digest="$(sha256sum -- "$path")"
+  [[ "${digest%% *}" == "${GSR_REPLAY_RECORDER_SHA256,,}" ]] || die "Custom recorder checksum mismatch; refusing to execute it."
+}
+
+validate_clip_duration() {
+  validate_integer "Clip duration" "$1" 2 86400
+  ((10#$1 <= 10#$GSR_REPLAY_SECONDS)) || die "Clip duration cannot exceed the replay buffer ($GSR_REPLAY_SECONDS seconds)."
 }
 
 validate_integer() {
@@ -626,11 +891,11 @@ recorder_info_has_codec() {
 }
 
 ffmpeg_h264_nvenc_usable() {
-  timeout --signal=KILL 5 ffmpeg \
+  NVENC_PROBE_ERROR="$(timeout --signal=KILL 5 ffmpeg \
     -nostdin -hide_banner -loglevel error \
     -f lavfi -i 'color=size=64x64:rate=1' \
     -frames:v 1 -an -c:v h264_nvenc -f null - \
-    </dev/null >/dev/null 2>&1
+    </dev/null 2>&1)"
 }
 
 ffmpeg_h264_vulkan_usable() {
@@ -649,7 +914,8 @@ select_runtime_video_backend() {
   RUNTIME_VIDEO_CODEC="$GSR_REPLAY_CODEC"
   RUNTIME_VIDEO_ENCODER="gpu"
 
-  info="$(LC_ALL=C gpu-screen-recorder --info 2>/dev/null || true)"
+  require_command timeout
+  info="$(LC_ALL=C timeout --kill-after=1 5 "$RECORDER_COMMAND" --info 2>/dev/null)" || die "Recorder capability probe failed or timed out."
   vendor="$(recorder_info_value "$info" vendor || true)"
   [[ "${vendor,,}" == "nvidia" ]] || return 0
   case "$GSR_REPLAY_CODEC" in
@@ -657,10 +923,29 @@ select_runtime_video_backend() {
     *) return 0 ;;
   esac
 
+  # A standalone build with patched, linked FFmpeg advertises its own NVENC
+  # support. The unrelated system ffmpeg cannot validate that build's API.
+  if [[ -n "$GSR_REPLAY_RECORDER" ]] && recorder_info_has_codec "$info" h264; then
+    RUNTIME_VIDEO_CODEC=h264
+    return 0
+  fi
+
   require_command ffmpeg
   require_command timeout
   if ffmpeg_h264_nvenc_usable; then
     return 0
+  fi
+
+  # A successful one-frame Vulkan probe does not establish recorder stability
+  # with this incompatible FFmpeg/NVIDIA API combination.
+  if [[ "$NVENC_PROBE_ERROR" == *'Driver does not support the required nvenc API version'* ]]; then
+    if recorder_info_has_codec "$info" h264_software; then
+      RUNTIME_VIDEO_CODEC="h264"
+      RUNTIME_VIDEO_ENCODER="cpu"
+      printf '%s\n' 'Warning: FFmpeg requires a newer NVENC API than the NVIDIA driver provides; using CPU encoding and bypassing Vulkan. CPU usage may increase.' >&2
+      return 0
+    fi
+    die_permanent "No usable H.264 encoder is available: incompatible NVENC API and no software fallback."
   fi
 
   if recorder_info_has_codec "$info" h264_vulkan && ffmpeg_h264_vulkan_usable; then
@@ -683,12 +968,12 @@ run_recorder() {
   require_config
   load_config
   validate_config
-  require_command gpu-screen-recorder
+  require_recorder
   require_command flock
   prepare_output_dir
   [[ -x "$CALLBACK_PATH" ]] || die "Replay callback is missing. $REINSTALL_HINT"
-  clear_save_request
   select_runtime_video_backend
+  clear_save_request
 
   local -a args=(
     -w "$GSR_REPLAY_MONITOR"
@@ -704,6 +989,10 @@ run_recorder() {
   if [[ "$RUNTIME_VIDEO_ENCODER" == "cpu" ]]; then
     args+=( -encoder cpu )
   fi
+  if command -v gsr-cli >/dev/null 2>&1; then
+    prepare_replay_socket_dir
+    args+=( -ipc "$IPC_PATH" -restart-replay-on-save no )
+  fi
   args+=(
     -fm cfr
     -fallback-cpu-encoding yes
@@ -715,11 +1004,46 @@ run_recorder() {
   fi
   if [[ "$GSR_REPLAY_AUDIO" == "default_output" ]]; then
     args+=( -a default_output -a default_input )
+  elif [[ "$GSR_REPLAY_AUDIO" == "tracks" ]]; then
+    local source
+    parse_audio_tracks "$GSR_REPLAY_AUDIO_TRACKS" || die "Invalid audio tracks."
+    for source in "${AUDIO_TRACK_SOURCES[@]}"; do
+      args+=( -a "$source" )
+    done
   elif [[ "$GSR_REPLAY_AUDIO" != "none" ]]; then
     args+=( -a "$GSR_REPLAY_AUDIO" )
   fi
 
-  exec -a gsr-replay-buffer gpu-screen-recorder "${args[@]}"
+  # Keep the recorder as MainPID so save/stop signals still reach it directly.
+  exec -a gsr-replay-buffer "$RECORDER_COMMAND" "${args[@]}" 2> >(monitor_capture_log "$$")
+}
+
+monitor_capture_log() {
+  local recorder_pid="${1:-}" line recovery_requested=false
+  [[ "$recorder_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line" >&2
+    if [[ "$recovery_requested" == false && "$line" == *'gsr_capture_kms_pre_capture: no drm found, capture will fail'* ]]; then
+      recovery_requested=true
+      # Validation failures must not close stderr or hide later recorder logs.
+      if ! (recover_lost_capture "$recorder_pid"); then
+        printf 'Warning: automatic recovery of the lost capture failed.\n' >&2
+      fi
+    fi
+  done
+}
+
+recover_lost_capture() {
+  local recorder_pid="$1" state current_pid
+  verify_service_unit
+  state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)" || return 1
+  [[ "$state" == active || "$state" == reloading ]] || return 0
+  current_pid="$(systemctl --user show "$SERVICE_NAME" --property=MainPID --value)" || return 1
+  # Ignore late logs from an old recorder or a manually launched instance.
+  [[ "$current_pid" == "$recorder_pid" ]] || return 0
+  printf 'Capture lost its DRM frames; restarting the replay buffer when the display is available.\n' >&2
+  # Never override a concurrent explicit stop, or start an inactive buffer.
+  systemctl --user --no-block --job-mode=fail try-restart "$SERVICE_NAME"
 }
 
 replay_saved() {
@@ -773,8 +1097,12 @@ finalize_replay_audio() {
   [[ -f "$file" && ! -L "$file" && -f "$pending" && ! -L "$pending" ]] || return 1
   filesystem_available "$file" "$GSR_REPLAY_REQUIRED_FS_UUID" || return 1
   probe_media "$file" || return 1
-  if ((MEDIA_AUDIO_STREAMS <= 1)); then
+  if ((MEDIA_AUDIO_STREAMS <= 1)) || [[ "$MEDIA_FIRST_AUDIO_TITLE" == "$MIX_TRACK_TITLE" ]]; then
     complete_audio_pending "$pending"
+    return
+  fi
+  if [[ "$GSR_REPLAY_AUDIO" == "tracks" ]]; then
+    finalize_track_audio "$file" "$pending"
     return
   fi
   ((MEDIA_AUDIO_STREAMS == 2)) || return 1
@@ -825,6 +1153,126 @@ finalize_replay_audio() {
   complete_audio_pending "$pending"
 }
 
+# GSR_REPLAY_AUDIO=tracks records each "Label=source" entry of
+# GSR_REPLAY_AUDIO_TRACKS (separated by ';') as its own audio track, e.g.
+# "Game=app:java;Music=app:spotify;Voice=default_input".
+parse_audio_tracks() {
+  local spec="$1" entry label source
+  local -a entries=()
+  AUDIO_TRACK_LABELS=()
+  AUDIO_TRACK_SOURCES=()
+  [[ -n "$spec" ]] || return 1
+  IFS=';' read -r -a entries <<< "$spec"
+  for entry in "${entries[@]}"; do
+    [[ -n "${entry//[[:space:]]/}" ]] || continue
+    [[ "$entry" == *=* ]] || return 1
+    label="${entry%%=*}"
+    source="${entry#*=}"
+    label="${label#"${label%%[![:space:]]*}"}"
+    label="${label%"${label##*[![:space:]]}"}"
+    [[ "$label" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._-]{0,31}$ && "$label" != "$MIX_TRACK_TITLE" ]] || return 1
+    [[ -n "$source" && "$source" != *=* ]] || return 1
+    AUDIO_TRACK_LABELS+=("$label")
+    AUDIO_TRACK_SOURCES+=("$source")
+  done
+  ((${#AUDIO_TRACK_SOURCES[@]} >= 1 && ${#AUDIO_TRACK_SOURCES[@]} <= 8))
+}
+
+# Microphone tracks follow the headphone rule of the default mode in the mix:
+# they are only heard while headphones were active, so speakers picked up by
+# the microphone don't echo. Their own track always keeps everything.
+audio_track_is_microphone() {
+  [[ "$1" == default_input || "$1" == *"|default_input" || "$1" == "default_input|"* || "$1" == *"|default_input|"* ]]
+}
+
+# Puts a mix of every track first, so any player plays everything, and keeps
+# each recorded track after it, named, for editors that pick tracks.
+finalize_track_audio() {
+  local file="$1" pending="$2" temp duration whole_duration rounded_duration fraction end_time start_time
+  local microphone_intervals="" filter="" inputs="" source_signature count index mixed=0 label
+  local -a labels=() metadata=()
+  count="$MEDIA_AUDIO_STREAMS"
+  duration="$MEDIA_DURATION"
+  parse_audio_tracks "$GSR_REPLAY_AUDIO_TRACKS" || return 1
+  if ((count == ${#AUDIO_TRACK_LABELS[@]})); then
+    labels=("${AUDIO_TRACK_LABELS[@]}")
+  else
+    # The track list changed since this clip was recorded; keep its audio
+    # under neutral names rather than guessing.
+    for ((index = 0; index < count; index += 1)); do
+      labels+=("Track $((index + 1))")
+    done
+  fi
+
+  source_signature="$(file_signature "$file")" || return 1
+  read_audio_pending "$pending" "$source_signature" || return 1
+  end_time="$(save_record_timestamp "$AUDIO_PENDING_RECORD")" || return 1
+  [[ "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  whole_duration="${duration%%.*}"
+  rounded_duration="$((10#$whole_duration))"
+  fraction="${duration#*.}"
+  if [[ "$duration" == *.* && ! "$fraction" =~ ^0+$ ]]; then
+    ((rounded_duration += 1))
+  fi
+  start_time="$((end_time - rounded_duration))"
+
+  for ((index = 0; index < count; index += 1)); do
+    if ((count == ${#AUDIO_TRACK_SOURCES[@]})) && audio_track_is_microphone "${AUDIO_TRACK_SOURCES[$index]}"; then
+      if [[ -z "$microphone_intervals" ]]; then
+        microphone_intervals="$(microphone_enable_expression "$start_time" "$end_time" "$duration")" || return 1
+        [[ -n "$microphone_intervals" ]] || microphone_intervals="0"
+      fi
+      [[ "$microphone_intervals" != "0" ]] || continue
+      filter+="[0:a:${index}]volume='if(gt(${microphone_intervals},0),1,0)':eval=frame[t${index}];"
+    else
+      filter+="[0:a:${index}]anull[t${index}];"
+    fi
+    inputs+="[t${index}]"
+    ((mixed += 1))
+  done
+  if ((mixed == 0)); then
+    filter="anullsrc=r=48000:cl=stereo,atrim=duration=${duration}[a]"
+  elif ((mixed == 1)); then
+    filter+="${inputs}alimiter=limit=0.95[a]"
+  else
+    filter+="${inputs}amix=inputs=${mixed}:duration=longest:normalize=0,alimiter=limit=0.95[a]"
+  fi
+
+  # MP4 keeps a track's name as its handler name; players and editors show it.
+  metadata=( -metadata:s:a:0 "title=$MIX_TRACK_TITLE" -metadata:s:a:0 "handler_name=$MIX_TRACK_TITLE" -disposition:a:0 default )
+  for ((index = 0; index < count; index += 1)); do
+    label="${labels[$index]}"
+    metadata+=( "-metadata:s:a:$((index + 1))" "title=$label" "-metadata:s:a:$((index + 1))" "handler_name=$label"
+      "-disposition:a:$((index + 1))" 0 )
+  done
+
+  temp="$(mktemp "$(dirname -- "$file")/.gsr-replay-audio.XXXXXX.mp4")" || return 1
+  if ! ffmpeg -hide_banner -loglevel error -y -i "$file" \
+    -filter_complex "$filter" \
+    -map 0:v:0 -map '[a]' -map 0:a -map_metadata 0 \
+    -c:v copy -c:a copy -c:a:0 aac -b:a:0 192k "${metadata[@]}" -movflags +faststart "$temp"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+  probe_media "$temp" || {
+    rm -f -- "$temp"
+    return 1
+  }
+  if ((MEDIA_VIDEO_STREAMS < 1 || MEDIA_AUDIO_STREAMS != count + 1)) ||
+     [[ "$MEDIA_FIRST_AUDIO_TITLE" != "$MIX_TRACK_TITLE" || ! -s "$temp" ]] ||
+     [[ "$(file_signature "$file" 2>/dev/null || true)" != "$source_signature" ]] ||
+     ! chmod --reference="$file" -- "$temp" || ! touch -r "$file" -- "$temp" ||
+     ! sync -- "$temp" ||
+     ! filesystem_available "$file" "$GSR_REPLAY_REQUIRED_FS_UUID" ||
+     [[ "$(file_signature "$file" 2>/dev/null || true)" != "$source_signature" ]] ||
+     ! mv -fT -- "$temp" "$file" ||
+     ! sync -- "$file" || ! sync -- "$(dirname -- "$file")"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+  complete_audio_pending "$pending"
+}
+
 prepare_replay_for_archive() {
   local file="$1" pending
   pending="$(audio_pending_path "$file")"
@@ -834,7 +1282,7 @@ prepare_replay_for_archive() {
   fi
   probe_media "$file" || return 1
   ((MEDIA_VIDEO_STREAMS >= 1)) || return 1
-  if ((MEDIA_AUDIO_STREAMS <= 1)); then
+  if ((MEDIA_AUDIO_STREAMS <= 1)) || [[ "$MEDIA_FIRST_AUDIO_TITLE" == "$MIX_TRACK_TITLE" ]]; then
     [[ ! -f "$pending" ]] || complete_audio_pending "$pending"
     return
   fi
@@ -847,13 +1295,20 @@ probe_media() {
   MEDIA_VIDEO_STREAMS=0
   MEDIA_AUDIO_STREAMS=0
   MEDIA_DURATION=""
+  MEDIA_FIRST_AUDIO_TITLE=""
+  local last_type=""
   # Read all metadata in one process; callers still recheck replaced files.
-  output="$(ffprobe -v error -show_entries stream=codec_type:format=duration \
+  output="$(ffprobe -v error -show_entries stream=codec_type:stream_tags=handler_name:format=duration \
     -of default=noprint_wrappers=1 -- "$file")" || return 1
   while IFS='=' read -r key value; do
     case "$key=$value" in
-      codec_type=video) ((MEDIA_VIDEO_STREAMS += 1)) ;;
-      codec_type=audio) ((MEDIA_AUDIO_STREAMS += 1)) ;;
+      codec_type=video) ((MEDIA_VIDEO_STREAMS += 1)); last_type=video ;;
+      codec_type=audio) ((MEDIA_AUDIO_STREAMS += 1)); last_type=audio ;;
+      TAG:handler_name=*)
+        if [[ "$last_type" == audio ]] && ((MEDIA_AUDIO_STREAMS == 1)); then
+          MEDIA_FIRST_AUDIO_TITLE="$value"
+        fi
+        ;;
       duration=*) MEDIA_DURATION="$value" ;;
     esac
   done <<< "$output"
@@ -1101,32 +1556,65 @@ microphone_enable_expression() {
 }
 
 save_replay() {
+  (( $# <= 1 )) || die "Usage: gsr-replay save [seconds]"
   require_config
   load_config
   validate_config
+  local seconds="${1:-$GSR_REPLAY_CLIP_SECONDS}" state ipc_status
+  validate_clip_duration "$seconds"
+  seconds="$((10#$seconds))"
   prepare_output_dir
   require_command systemctl
   verify_service_unit
 
   if ! service_active; then
-    notify "Replay buffer is starting" "Try saving again in a moment." normal 5000
+    state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)"
+    [[ "$state" != activating && "$state" != deactivating ]] || die "Replay buffer is $state; wait for that transition to finish."
+    systemctl --user reset-failed "$SERVICE_NAME"
     systemctl --user start "$SERVICE_NAME"
+    notify_service_action start
     die "Replay buffer was not running. It has been started; try again in a moment."
   fi
 
   require_command flock
   require_command sync
-  create_save_request
-  if ! systemctl --user kill --kill-whom=main --signal=SIGUSR1 "$SERVICE_NAME"; then
-    remove_save_request "$SAVE_REQUEST_RECORD"
-    die "Could not request a replay save."
+  if [[ -S "$IPC_PATH" ]]; then
+    require_command gsr-cli
+    require_command timeout
+    verify_replay_socket
+    create_save_request
+    if timeout --kill-after=2 "$SAVE_IPC_TIMEOUT_SECONDS" gsr-cli -ipc "$IPC_PATH" save-replay "$seconds" restart-replay=false >/dev/null; then
+      :
+    else
+      ipc_status=$?
+      if [[ "$ipc_status" == 124 || "$ipc_status" == 137 ]]; then
+        # The recorder might still finish the request. Keep its matching state
+        # so another save cannot take its place and cancellation stays possible.
+        notify "Replay save is taking too long" "Use cancel-save to stop the pending save and replay buffer." critical 7000
+        die "Replay save timed out; the request remains pending. Run 'gsr-replay cancel-save'."
+      fi
+      remove_save_request "$SAVE_REQUEST_RECORD"
+      die "Could not save the selected replay length."
+    fi
+  elif ((seconds == 10#$GSR_REPLAY_SECONDS)); then
+    # Older recorders can still save their full buffer through systemd.
+    create_save_request
+    if ! systemctl --user kill --kill-whom=main --signal=SIGUSR1 "$SERVICE_NAME"; then
+      remove_save_request "$SAVE_REQUEST_RECORD"
+      die "Could not request a replay save."
+    fi
+  else
+    die "Selected clip length requires the recorder IPC socket. Run 'gsr-replay restart' with GPU Screen Recorder 6.0.1 or newer."
   fi
   printf 'Replay save requested.\n'
 }
 
 create_save_request() {
-  local now current="" current_timestamp age temp record
+  local now current="" current_timestamp age temp record output
   mkdir -p "$CONFIG_DIR"
+  ensure_safe_lock_file "$CANCEL_LOCK_FILE"
+  exec 6>>"$CANCEL_LOCK_FILE"
+  flock -s -n 6 || die "A replay save is being cancelled. Wait for it to finish."
   ensure_safe_lock_file "$SAVE_REQUEST_LOCK_FILE"
   exec 8>>"$SAVE_REQUEST_LOCK_FILE"
   flock 8
@@ -1144,6 +1632,11 @@ create_save_request() {
     die "Replay save state is not a regular file: $SAVE_REQUEST_TIME_FILE"
   fi
 
+  # The recorder names clips with second precision and opens them for writing.
+  # A callback can already have cleared the request during that same second.
+  output="$GSR_REPLAY_DIR/Replay_$(date +%Y-%m-%d_%H-%M-%S).mp4"
+  [[ ! -e "$output" && ! -L "$output" ]] || die "Replay output already exists for this second. Try again in a moment."
+
   record="$((10#$now))|${BASHPID:-$$}:$RANDOM"
   temp="$(mktemp "$CONFIG_DIR/.save-request-time.XXXXXX")" || return 1
   chmod 600 "$temp" || {
@@ -1158,6 +1651,8 @@ create_save_request() {
   SAVE_REQUEST_RECORD="$record"
   flock -u 8
   exec 8>&-
+  flock -u 6
+  exec 6>&-
 }
 
 remove_save_request() {
@@ -1179,8 +1674,78 @@ remove_save_request() {
   exec 8>&-
 }
 
+save_in_progress() {
+  local record timestamp now age pending cancelled=0 value
+  if [[ -f "$SAVE_CANCELLED_TIME_FILE" && ! -L "$SAVE_CANCELLED_TIME_FILE" ]]; then
+    value="$(<"$SAVE_CANCELLED_TIME_FILE")"
+    [[ ! "$value" =~ ^[0-9]{1,12}$ ]] || cancelled="$((10#$value))"
+  fi
+  if [[ -f "$SAVE_REQUEST_TIME_FILE" && ! -L "$SAVE_REQUEST_TIME_FILE" ]]; then
+    record="$(<"$SAVE_REQUEST_TIME_FILE")"
+    if timestamp="$(save_record_timestamp "$record" 2>/dev/null)"; then
+      now="$(date +%s)"
+      age="$((10#$now - timestamp))"
+      ((age >= 0 && timestamp > cancelled)) && return 0
+    fi
+  fi
+  local -a files=("$GSR_REPLAY_DIR"/.*"$AUDIO_PENDING_SUFFIX")
+  for pending in "${files[@]}"; do
+    [[ -f "$pending" && ! -L "$pending" ]] || continue
+    IFS= read -r -d '' -n 160 record <"$pending" || continue
+    timestamp="$(save_record_timestamp "$record" 2>/dev/null)" || continue
+    ((timestamp > cancelled)) && return 0
+  done
+  return 1
+}
+
+cancel_replay_save() {
+  require_config
+  load_config
+  validate_config
+  require_command systemctl
+  require_command flock
+  require_command sync
+  verify_service_unit
+  ensure_safe_lock_file "$CANCEL_LOCK_FILE"
+  exec 6>>"$CANCEL_LOCK_FILE"
+  flock -n 6 || die "A replay cancellation is already in progress."
+  if ! save_in_progress; then
+    printf 'No replay save is in progress.\n'
+    return 0
+  fi
+  ensure_safe_lock_file "$SAVE_CANCELLED_TIME_FILE"
+  # The recorder has no per-save cancellation command. Stop its owned unit;
+  # existing videos and interrupted audio recovery files remain untouched.
+  local state attempt temp recorder_pid current_pid
+  recorder_pid="$(systemctl --user show "$SERVICE_NAME" --property=MainPID --value)"
+  systemctl --user --no-block stop "$SERVICE_NAME"
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)"
+    [[ "$state" != inactive && "$state" != failed ]] || break
+    sleep 0.1
+  done
+  if [[ "$state" == deactivating ]]; then
+    verify_service_unit
+    current_pid="$(systemctl --user show "$SERVICE_NAME" --property=MainPID --value)"
+    [[ "$current_pid" == "$recorder_pid" || "$current_pid" == 0 ]] || die "Recorder changed during cancellation; refusing to force stop it."
+    systemctl --user kill --kill-whom=all --signal=SIGKILL "$SERVICE_NAME"
+    systemctl --user stop "$SERVICE_NAME"
+    state="$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)"
+  fi
+  [[ "$state" == inactive || "$state" == failed ]] || die "Could not stop the pending replay save."
+  temp="$(mktemp "$CONFIG_DIR/.save-cancelled-time.XXXXXX")"
+  if ! date +%s >"$temp" || ! sync -- "$temp" ||
+     ! mv -fT -- "$temp" "$SAVE_CANCELLED_TIME_FILE" || ! sync -- "$CONFIG_DIR"; then
+    rm -f -- "$temp"
+    die "Could not record the replay cancellation."
+  fi
+  clear_save_request
+  notify "Replay buffer stopped" "" normal 5000
+  printf 'Replay save cancelled; replay buffer stopped.\n'
+}
+
 service_command() {
-  local action="$1"
+  local action="$1" was_active=false
   if [[ "$action" != "stop" ]]; then
     require_config
     load_config
@@ -1189,8 +1754,96 @@ service_command() {
   fi
   require_command systemctl
   verify_service_unit
+  if service_active; then was_active=true; fi
+  if [[ "$action" != stop ]]; then
+    systemctl --user reset-failed "$SERVICE_NAME"
+  fi
   systemctl --user "$action" "$SERVICE_NAME"
   printf 'Replay buffer %s.\n' "$(past_tense "$action")"
+  if [[ "$action" == restart || ( "$action" == start && "$was_active" == false ) ||
+        ( "$action" == stop && "$was_active" == true ) ]]; then
+    # A broken or missing configuration must never prevent stopping recording.
+    (load_config; notify_service_action "$action") 2>/dev/null || true
+  fi
+}
+
+notify_service_action() {
+  case "$1" in
+    start | restart) notify "Replay buffer started" "" ;;
+    stop) notify "Replay buffer stopped" "" ;;
+  esac
+}
+
+replay_duration() {
+  (( $# <= 1 )) || die "Usage: gsr-replay duration [seconds]"
+  require_config
+  require_command flock
+  [[ ! -L "$CONFIG_FILE" ]] || die "Clip duration cannot update a symlinked configuration."
+  ensure_safe_lock_file "$DURATION_LOCK_FILE"
+  exec 9>>"$DURATION_LOCK_FILE"
+  flock 9
+  load_config
+  validate_config
+  if (( $# == 0 )); then
+    printf '%s\n' "$((10#$GSR_REPLAY_CLIP_SECONDS))"
+    return 0
+  fi
+  local seconds="$1" previous="$GSR_REPLAY_CLIP_SECONDS"
+  validate_clip_duration "$seconds"
+  GSR_REPLAY_CLIP_SECONDS="$((10#$seconds))"
+  if ((10#$previous != GSR_REPLAY_CLIP_SECONDS)); then
+    write_clip_duration "$GSR_REPLAY_CLIP_SECONDS"
+  fi
+  printf 'Clip duration: %s.\n' "$(format_duration "$GSR_REPLAY_CLIP_SECONDS")"
+}
+
+write_clip_duration() {
+  local seconds="$1" line temp found=false
+  temp="$(mktemp "$CONFIG_DIR/.duration.XXXXXX")"
+  if ! chmod --reference="$CONFIG_FILE" "$temp"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == GSR_REPLAY_CLIP_SECONDS=* ]]; then
+      line="GSR_REPLAY_CLIP_SECONDS=$seconds"
+      found=true
+    fi
+    printf '%s\n' "$line" >>"$temp"
+  done <"$CONFIG_FILE"
+  [[ "$found" == true ]] || printf 'GSR_REPLAY_CLIP_SECONDS=%s\n' "$seconds" >>"$temp"
+  mv -fT -- "$temp" "$CONFIG_FILE"
+}
+
+prepare_replay_socket_dir() {
+  local LC_ALL=C
+  (( ${#IPC_PATH} < 108 )) || die "Replay IPC socket path is too long: $IPC_PATH"
+  [[ ! -L "$IPC_DIR" && ( ! -e "$IPC_DIR" || ( -d "$IPC_DIR" && -O "$IPC_DIR" ) ) ]] ||
+    die "Replay socket directory is unsafe: $IPC_DIR"
+  if [[ ! -d "$IPC_DIR" ]]; then
+    mkdir -m 700 -- "$IPC_DIR"
+  fi
+  chmod 700 -- "$IPC_DIR"
+}
+
+verify_replay_socket() {
+  local pid inode="" fd target socket_path _number _refs _protocol _flags type state candidate
+  [[ -d "$IPC_DIR" && ! -L "$IPC_DIR" && -O "$IPC_DIR" &&
+     -S "$IPC_PATH" && ! -L "$IPC_PATH" && -O "$IPC_PATH" ]] || die "Replay IPC socket is unsafe."
+  pid="$(systemctl --user show "$SERVICE_NAME" --property=MainPID --value)"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die "The managed replay recorder is not running."
+  while read -r _number _refs _protocol _flags type state candidate socket_path; do
+    if [[ "$socket_path" == "$IPC_PATH" && "$type" == 0001 && "$state" == 01 ]]; then
+      inode="$candidate"
+      break
+    fi
+  done </proc/net/unix
+  [[ "$inode" =~ ^[0-9]+$ ]] || die "Replay IPC socket is not listening."
+  for fd in /proc/"$pid"/fd/*; do
+    target="$(readlink -- "$fd" 2>/dev/null || true)"
+    [[ "$target" != "socket:[$inode]" ]] || return 0
+  done
+  die "Replay IPC socket does not belong to the managed recorder."
 }
 
 toggle() {
@@ -1216,6 +1869,7 @@ unit_dropins() {
 verify_service_unit() {
   verify_unit_file "$SERVICE_NAME" "$SERVICE_PATH" "user service"
   verify_unit_file "$AUDIO_MONITOR_SERVICE_NAME" "$AUDIO_MONITOR_SERVICE_PATH" "audio monitor service"
+  verify_unit_file "$RESUME_MONITOR_SERVICE_NAME" "$RESUME_MONITOR_SERVICE_PATH" "resume monitor service"
 }
 
 verify_archive_units() {
@@ -1264,8 +1918,13 @@ status() {
   printf 'Replay buffer: %s\n' "$state"
   printf 'Display:       %s\n' "$GSR_REPLAY_MONITOR"
   printf 'Resolution:    %s at %s FPS\n' "$GSR_REPLAY_RESOLUTION" "$GSR_REPLAY_FPS"
-  printf 'Duration:      %s\n' "$(format_duration "$GSR_REPLAY_SECONDS")"
-  printf 'Audio:         %s\n' "$GSR_REPLAY_AUDIO"
+  printf 'Buffer:        %s\n' "$(format_duration "$GSR_REPLAY_SECONDS")"
+  printf 'Clip length:   %s\n' "$(format_duration "$GSR_REPLAY_CLIP_SECONDS")"
+  if [[ "$GSR_REPLAY_AUDIO" == "tracks" ]]; then
+    printf 'Audio:         separate tracks: %s\n' "$GSR_REPLAY_AUDIO_TRACKS"
+  else
+    printf 'Audio:         %s\n' "$GSR_REPLAY_AUDIO"
+  fi
   printf 'Output:        %s\n' "$GSR_REPLAY_DIR"
   if [[ -n "$GSR_REPLAY_ARCHIVE_DIR" ]]; then
     printf 'Archive:       %s after %s\n' "$GSR_REPLAY_ARCHIVE_DIR" "$(format_duration "$GSR_REPLAY_ARCHIVE_AFTER_SECONDS")"
@@ -1283,10 +1942,19 @@ show_config() {
 
 doctor() {
   load_config
-  local errors=0 monitor_found=false
+  local errors=0 monitor_found=false recorder_valid=false
 
-  check_command gpu-screen-recorder true || ((errors += 1))
+  if (require_recorder); then
+    recorder_valid=true
+    check_ok "Recorder" "$RECORDER_COMMAND"
+  else
+    check_error "Recorder" "Missing or failed recorder integrity validation."
+    ((errors += 1))
+  fi
   check_command systemctl true || ((errors += 1))
+  check_command busctl true || ((errors += 1))
+  check_command timeout true || ((errors += 1))
+  check_command systemd-inhibit true || ((errors += 1))
   check_command ffmpeg true || ((errors += 1))
   check_command ffprobe true || ((errors += 1))
   check_command flock true || ((errors += 1))
@@ -1294,7 +1962,7 @@ doctor() {
   if [[ -n "$GSR_REPLAY_REQUIRED_FS_UUID" || -n "$GSR_REPLAY_ARCHIVE_REQUIRED_FS_UUID" ]]; then
     check_command findmnt true || ((errors += 1))
   fi
-  if [[ "$GSR_REPLAY_AUDIO" == "default_output" ]]; then
+  if [[ "$GSR_REPLAY_AUDIO" == "default_output" || "$GSR_REPLAY_AUDIO" == "tracks" ]]; then
     check_command pactl true || ((errors += 1))
   fi
   check_command notify-send false || true
@@ -1313,6 +1981,7 @@ doctor() {
 
   check_unit_file "$SERVICE_NAME" "$SERVICE_PATH" "User service" || ((errors += 1))
   check_unit_file "$AUDIO_MONITOR_SERVICE_NAME" "$AUDIO_MONITOR_SERVICE_PATH" "Audio monitor" || ((errors += 1))
+  check_unit_file "$RESUME_MONITOR_SERVICE_NAME" "$RESUME_MONITOR_SERVICE_PATH" "Resume monitor" || ((errors += 1))
 
   if [[ -x "$CALLBACK_PATH" ]]; then
     check_ok "Replay callback" "$CALLBACK_PATH"
@@ -1323,10 +1992,10 @@ doctor() {
 
   if [[ "$GSR_REPLAY_MONITOR" == "portal" ]]; then
     check_ok "Capture display" "Portal selection"
-  elif command -v gpu-screen-recorder >/dev/null 2>&1; then
+  elif [[ "$recorder_valid" == "true" ]] && command -v timeout >/dev/null 2>&1; then
     while IFS='|' read -r name _; do
       [[ "$name" == "$GSR_REPLAY_MONITOR" ]] && monitor_found=true
-    done < <(gpu-screen-recorder --list-monitors 2>/dev/null || true)
+    done < <(timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-monitors 2>/dev/null || true)
     if [[ "$monitor_found" == "true" ]]; then
       check_ok "Capture display" "$GSR_REPLAY_MONITOR"
     else
@@ -1406,6 +2075,15 @@ doctor() {
 
   if service_active; then
     check_ok "Replay buffer" "Active"
+    if resume_events_supported && command -v stdbuf >/dev/null 2>&1; then
+      if systemctl --user is-active --quiet "$RESUME_MONITOR_SERVICE_NAME"; then
+        check_ok "Resume recovery" "Monitor active"
+      else
+        check_warn "Resume recovery" "Monitor inactive. Run 'gsr-replay restart' to restore wake recovery."
+      fi
+    else
+      check_warn "Resume recovery" "Requires busctl wait (systemd 257 or newer) and stdbuf."
+    fi
   else
     check_warn "Replay buffer" "Inactive"
   fi
@@ -1460,13 +2138,13 @@ check_warn() { printf '[WARN]  %-18s %s\n' "$1" "$2"; }
 check_error() { printf '[ERROR] %-18s %s\n' "$1" "$2"; }
 
 setup() {
-  require_command gpu-screen-recorder
   require_command systemctl
   systemctl --user show-environment >/dev/null 2>&1 || die "The systemd user manager is unavailable."
   systemctl --user daemon-reload
   verify_service_unit
   verify_archive_units
   load_config
+  require_recorder
   local previous_hyprland_config="$GSR_REPLAY_HYPRLAND_CONFIG"
   local previous_hyprland_toggle_bind="$GSR_REPLAY_HYPRLAND_TOGGLE_BIND"
   local previous_hyprland_save_bind="$GSR_REPLAY_HYPRLAND_SAVE_BIND"
@@ -1479,7 +2157,10 @@ setup() {
   choose_monitor
   ask_text GSR_REPLAY_RESOLUTION "Output resolution" "$GSR_REPLAY_RESOLUTION" validate_resolution_value
   ask_integer GSR_REPLAY_FPS "Frame rate" "$GSR_REPLAY_FPS" 1 240
-  ask_integer GSR_REPLAY_SECONDS "Replay duration in seconds" "$GSR_REPLAY_SECONDS" 2 86400
+  ask_integer GSR_REPLAY_SECONDS "Replay buffer duration in seconds" "$GSR_REPLAY_SECONDS" 2 86400
+  if ((10#$GSR_REPLAY_CLIP_SECONDS > 10#$GSR_REPLAY_SECONDS)); then
+    GSR_REPLAY_CLIP_SECONDS="$GSR_REPLAY_SECONDS"
+  fi
   choose_audio
   ask_integer GSR_REPLAY_BITRATE "Video bitrate in kbps" "$GSR_REPLAY_BITRATE" 500 200000
   choose_storage
@@ -1547,6 +2228,7 @@ setup() {
     systemctl --user disable --now "$ARCHIVE_TIMER_NAME" >/dev/null 2>&1 || true
   fi
 
+  systemctl --user reset-failed "$SERVICE_NAME"
   if [[ "$autostart" == "true" ]]; then
     systemctl --user enable "$SERVICE_NAME"
     if service_active; then
@@ -1612,7 +2294,7 @@ choose_monitor() {
     resolutions+=("${resolution:-$GSR_REPLAY_RESOLUTION}")
     ((index += 1))
     [[ "$name" == "$GSR_REPLAY_MONITOR" ]] && default_index="$index"
-  done < <(gpu-screen-recorder --list-monitors 2>/dev/null || true)
+  done < <(timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-monitors 2>/dev/null || true)
 
   if [[ -f "$CONFIG_FILE" && "$GSR_REPLAY_MONITOR" != "portal" && "$index" -gt 0 ]]; then
     local configured_found=false candidate
@@ -1652,7 +2334,7 @@ choose_audio() {
     values+=("$name")
     ((index += 1))
     [[ "$name" == "$GSR_REPLAY_AUDIO" ]] && default_index="$index"
-  done < <(gpu-screen-recorder --list-audio-devices 2>/dev/null || true)
+  done < <(timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-audio-devices 2>/dev/null || true)
 
   if [[ -f "$CONFIG_FILE" && "$GSR_REPLAY_AUDIO" != "none" && "$index" -gt 0 ]]; then
     local configured_found=false candidate
@@ -1666,11 +2348,30 @@ choose_audio() {
     fi
   fi
 
+  labels+=("Separate tracks per application, chosen when editing")
+  values+=("tracks")
+  [[ "$GSR_REPLAY_AUDIO" == "tracks" ]] && default_index="${#values[@]}"
   labels+=("No audio")
   values+=("none")
   [[ "$GSR_REPLAY_AUDIO" == "none" ]] && default_index="${#values[@]}"
   select_option selected "Which audio source should be recorded?" "$default_index" labels values
   GSR_REPLAY_AUDIO="$selected"
+  if [[ "$selected" == "tracks" ]]; then
+    printf '\nName each track and its source, separated by semicolons. Sources are\n'
+    printf 'default_output, default_input, device:NAME, app:NAME or app-inverse:NAME,\n'
+    printf "combined with '|'. Running applications: %s\n" \
+      "$(timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-application-audio 2>/dev/null | paste -sd ',' - || true)"
+    ask_text GSR_REPLAY_AUDIO_TRACKS "Audio tracks" \
+      "${GSR_REPLAY_AUDIO_TRACKS:-Desktop=default_output;Voice=default_input}" validate_audio_tracks_input
+  fi
+}
+
+validate_audio_tracks_input() {
+  if [[ ! "$1" =~ [[:cntrl:]] ]] && parse_audio_tracks "$1"; then
+    return 0
+  fi
+  printf "Use 'Label=source;Label=source' with 1-8 tracks.\n"
+  return 1
 }
 
 choose_storage() {
@@ -1852,9 +2553,13 @@ write_config() {
     write_setting GSR_REPLAY_RESOLUTION "$GSR_REPLAY_RESOLUTION"
     write_setting GSR_REPLAY_FPS "$GSR_REPLAY_FPS"
     write_setting GSR_REPLAY_SECONDS "$GSR_REPLAY_SECONDS"
+    write_setting GSR_REPLAY_CLIP_SECONDS "$GSR_REPLAY_CLIP_SECONDS"
     write_setting GSR_REPLAY_AUDIO "$GSR_REPLAY_AUDIO"
+    write_setting GSR_REPLAY_AUDIO_TRACKS "$GSR_REPLAY_AUDIO_TRACKS"
     write_setting GSR_REPLAY_BITRATE "$GSR_REPLAY_BITRATE"
     write_setting GSR_REPLAY_CODEC "$GSR_REPLAY_CODEC"
+    write_setting GSR_REPLAY_RECORDER "$GSR_REPLAY_RECORDER"
+    write_setting GSR_REPLAY_RECORDER_SHA256 "$GSR_REPLAY_RECORDER_SHA256"
     write_setting GSR_REPLAY_STORAGE "$GSR_REPLAY_STORAGE"
     write_setting GSR_REPLAY_DIR "$GSR_REPLAY_DIR"
     write_setting GSR_REPLAY_REQUIRED_FS_UUID "$GSR_REPLAY_REQUIRED_FS_UUID"
@@ -2704,7 +3409,7 @@ reload_waybar() {
 }
 
 status_json() {
-  local text="$1"
+  local text="$1" details="${2:-false}"
   if [[ ! -f "$CONFIG_FILE" ]]; then
     printf '{"text":"%s","alt":"failed","tooltip":"Replay buffer is not configured\\nRun gsr-replay setup","class":"failed"}\n' "$(json_escape "$text")"
     return 0
@@ -2720,6 +3425,11 @@ status_json() {
     state="active"
     class="active"
     tooltip="Replay buffer is active"$'\n'"Display: $GSR_REPLAY_MONITOR"$'\n'"Buffer: $(format_duration "$GSR_REPLAY_SECONDS")"$'\n'"Left-click: Save clip"$'\n'"Right-click: Stop"
+  elif [[ "$details" == true ]] && command -v systemctl >/dev/null 2>&1 &&
+       [[ "$(systemctl --user show "$SERVICE_NAME" --property=ActiveState --value)" == activating ]]; then
+    state="starting"
+    class="starting"
+    tooltip="Replay buffer is starting"
   elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-failed --quiet "$SERVICE_NAME"; then
     state="failed"
     class="failed"
@@ -2733,7 +3443,14 @@ status_json() {
   json_escape "$text"
   printf '","alt":"%s","tooltip":"' "$state"
   json_escape "$tooltip"
-  printf '","class":"%s"}\n' "$class"
+  printf '","class":"%s"' "$class"
+  if [[ "$details" == true ]]; then
+    printf ',"seconds":%s,"clip_seconds":%s,"monitor":"%s","resolution":"%s","fps":%s' \
+      "$((10#$GSR_REPLAY_SECONDS))" "$((10#$GSR_REPLAY_CLIP_SECONDS))" "$(json_escape "$GSR_REPLAY_MONITOR")" \
+      "$(json_escape "$GSR_REPLAY_RESOLUTION")" "$((10#$GSR_REPLAY_FPS))"
+    if save_in_progress; then printf ',"saving":true'; else printf ',"saving":false'; fi
+  fi
+  printf '}\n'
 }
 
 json_escape() {
@@ -2747,13 +3464,17 @@ json_escape() {
 }
 
 list_monitors() {
-  require_command gpu-screen-recorder
-  gpu-screen-recorder --list-monitors
+  load_config
+  require_recorder
+  require_command timeout
+  timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-monitors
 }
 
 list_audio() {
-  require_command gpu-screen-recorder
-  gpu-screen-recorder --list-audio-devices
+  load_config
+  require_recorder
+  require_command timeout
+  timeout --kill-after=1 5 "$RECORDER_COMMAND" --list-audio-devices
 }
 
 notify() {
